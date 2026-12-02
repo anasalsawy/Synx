@@ -39,3 +39,17 @@ what L writes from its first word ("4th month" with the flag, "12" without).
   keys at once, cancellation, voice, deployment (serverless/GPU) and every GPU measurement: none done.
 - Latency: no solo-versus-shared comparison on a GPU. On CPU the first word is as fast as solo; later
   words wait for the other hands' steps because one device steps them in turn.
+
+## M3 (2026-12-02): durable state, lanes, effects, tasks
+Built from manual ch. 07, 08, 10, 11, 13: `store.py` (append-only boards with supersession and transactional
+sequence, lane registry, effect ledger with unknown outcomes, verdicts with late delivery, durable tasks, every
+call persona-scoped, refuses to start without SYNX_DB); runtime registers every lane with its parent, gives each
+big R three small r by default (ch. 08), refuses duplicate effects, stops on cancel, hands C's late objections to the
+next turn; API adds tasks, cancel, boards, lanes, /health, rejects n!=1.
+Run: 6 store tests, 3 API tests (memory, restart recovery, isolation between keys, loud failure), lane chain
+L->B->R->3 r on Qwen3-0.6B (opening words of L/B/R/r seeded through the engine; the rest generated).
+Fixed: a turn ended while B was still writing its <assign>.
+Still not built/verified: tool results returning into a running lane across requests; free generation of the
+tags by a small model; V (images); Embedder; Responses adapter; late-correction wording by L verified only by
+storage and delivery, not behaviour; GPU deployment and latency measurements (need approval).
+Decisions the manual leaves open and I chose: tag syntax, the "Note from X:" label, 4 slots, SQLite.

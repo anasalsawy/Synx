@@ -5,12 +5,13 @@ import pytest
 
 from synx.api import create_app
 from synx.engine import Engine
+from synx.store import Store
 
 
 @pytest.mark.asyncio
-async def test_auth_stream_and_plain_answers_on_the_real_model(real):
+async def test_auth_stream_and_plain_answers_on_the_real_model(real, tmp_path):
     model, tok = real
-    app = create_app(Engine(model), tok, keys={"k1": "alice"})
+    app = create_app(Engine(model), tok, keys={"k1": "alice"}, store=Store(str(tmp_path / "m.db")))
     body = {"messages": [{"role": "user", "content": "What is two plus two? Answer in one short sentence."}],
             "max_tokens": 30}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=300) as http:
@@ -29,3 +30,36 @@ async def test_auth_stream_and_plain_answers_on_the_real_model(real):
         assert json.loads(lines[-2][6:])["choices"][0]["finish_reason"] == "stop"
         print("\nplain:", repr(text), "| streamed:", repr(got))
         assert got.strip()
+
+
+@pytest.mark.asyncio
+async def test_memory_tasks_and_isolation_through_the_api(real, tmp_path):
+    """Manual ch. 10/13/16: durable record per persona, task lifecycle, nothing visible across keys."""
+    model, tok = real
+    db = str(tmp_path / "m.db")
+    app = create_app(Engine(model), tok, keys={"ka": "alice", "kb": "bob"}, store=Store(db))
+    A, B = {"Authorization": "Bearer ka"}, {"Authorization": "Bearer kb"}
+    body = {"messages": [{"role": "user", "content": "Say the word pineapple."}], "max_tokens": 20}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=300) as http:
+        r = await http.post("/v1/chat/completions", json=body, headers=A)
+        tid = r.headers["x-synx-task"]
+        assert (await http.get(f"/v1/synx/tasks/{tid}", headers=A)).json()["status"] == "done"
+        assert (await http.get(f"/v1/synx/tasks/{tid}", headers=B)).status_code == 404          # not bob's
+        assert (await http.post(f"/v1/synx/tasks/{tid}/cancel", headers=B)).status_code == 404
+        mine = (await http.get("/v1/synx/boards/conversation", headers=A)).json()["entries"]
+        assert [e["author"] for e in mine] == ["user", "L"] and "pineapple" in mine[0]["content"]
+        assert (await http.get("/v1/synx/boards/conversation", headers=B)).json()["entries"] == []
+        assert any(l["role"] == "L" for l in (await http.get("/v1/synx/lanes", headers=A)).json()["lanes"])
+        assert (await http.get("/v1/synx/lanes", headers=B)).json()["lanes"] == []
+        assert (await http.post("/v1/chat/completions", json={**body, "n": 2}, headers=A)).status_code == 400
+    # restart: a fresh app over the same file still has alice's history
+    app2 = create_app(Engine(model), tok, keys={"ka": "alice"}, store=Store(db))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url="http://t") as http:
+        assert len((await http.get("/v1/synx/boards/conversation", headers=A)).json()["entries"]) == 2
+
+
+def test_no_memory_configured_is_loud(real, monkeypatch):
+    model, tok = real
+    monkeypatch.delenv("SYNX_DB", raising=False)
+    with pytest.raises(Exception, match="SYNX_DB"):
+        create_app(Engine(model), tok, keys={})

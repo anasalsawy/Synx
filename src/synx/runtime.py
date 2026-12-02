@@ -19,12 +19,21 @@ from typing import AsyncIterator
 
 from . import policy, roles
 from .engine import Engine, Hand
+from .store import Store
 
 TAG = {"b_lane": re.compile(r"<b_lane name=\"([^\"]*)\">(.*?)</b_lane>", re.S),
        "assign": re.compile(r"<assign name=\"([^\"]*)\">(.*?)</assign>", re.S),
        "spawn": re.compile(r"<spawn>(.*?)</spawn>", re.S),
        "tool": re.compile(r"<tool_call>(.*?)</tool_call>", re.S)}
 OBJECT = re.compile(r"^\s*OBJECT:\s*(.+)$", re.M)
+
+
+# Ch. 08: three small r per task is the established default, not a maximum and not a requirement to
+# invent three side effects: with nothing better said they prepare, verify and try an alternative.
+DEFAULT_WORKERS = 3
+DEFAULT_PARTS = ("carry out the part of the task that changes something",
+                 "prepare and check what the task needs, read-only",
+                 "work out an alternative way and compare it")
 
 
 class SpeechFilter:
@@ -80,8 +89,8 @@ class Live:
 
 
 class Mind:
-    def __init__(self, engine: Engine, tokenizer, *, persona: str = "persona") -> None:
-        self.engine, self.tok, self.persona = engine, tokenizer, persona
+    def __init__(self, engine: Engine, tokenizer, *, persona: str = "persona", store=None) -> None:
+        self.engine, self.tok, self.persona, self.store = engine, tokenizer, persona, store
         self.eos = {tokenizer.eos_token_id, *(i for i in tokenizer.all_special_ids if i is not None)}
         self.im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self._turns = 0
@@ -107,7 +116,20 @@ class Mind:
 
     # ---- the turn ----------------------------------------------------------------------------------
     async def turn(self, messages: list[dict], *, tools: list[dict] | None = None, l_budget: int = 200,
-                   side_budget: int = 120, with_c: bool = True, max_hands: int = 8) -> AsyncIterator[Event]:
+                   side_budget: int = 120, with_c: bool = True, max_hands: int = 8,
+                   task: str | None = None, seed: dict[str, str] | None = None,
+                   workers: int = DEFAULT_WORKERS) -> AsyncIterator[Event]:
+        st, me = self.store, self.persona
+        late: list[dict] = []
+        if st:  # durable state: the person's words go on the Conversation Board; C's late objections arrive first
+            last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+            if last:
+                st.append(me, "conversation", str(last.get("content") or ""), author="user", ref=task or "")
+            late = st.undelivered(me)
+            if late:
+                messages = list(messages) + [{"role": "system", "content": "Late correction from C about an earlier "
+                    "answer; say so plainly if it was wrong: " + " | ".join(v["observation"] for v in late)}]
+                st.mark_delivered(me, [v["id"] for v in late])
         conv = self.conversation(messages)
         self._turns += 1
         prefix = f"{self.persona}.T{self._turns}."
@@ -115,15 +137,20 @@ class Mind:
         out: asyncio.Queue = asyncio.Queue()
         counter = {"lane": 0}
 
-        def start(name: str, lobe: str, role_text: str, budget: int, lane: str | None = None, tag: str = "") -> None:
+        def start(name: str, lobe: str, role_text: str, budget: int, lane: str | None = None, tag: str = "",
+                  parent: str = "") -> None:
             if name in live or len(live) >= max_hands:
                 out.put_nowait(Event("note", f"no room for {name}", name))
                 return
             hand = self.engine.add_hand(prefix + name, policy.Ident(self.persona, lobe, lane))
             lv = Live(hand, budget)
             lv.next_id = int(self.engine.prefill(hand, self.prompt_ids(conv, role_text)).argmax())
-            lv.queue = self.tok(roles.label(lobe, tag), add_special_tokens=False)["input_ids"]
+            opening = roles.label(lobe, tag) + (seed or {}).get(lobe, "")
+            lv.queue = self.tok(opening, add_special_tokens=False)["input_ids"]
             live[name] = lv
+            if st:
+                st.register_lane(me, prefix + name, role=lobe, parent=parent, responsibility=tag or role_text[:80],
+                                 objective=role_text[:200], reason="opened by " + (parent or "the request"))
 
         start("L", policy.L, roles.L_ROLE, l_budget)
         # B and C start with L, but L is never held up by their reading of the conversation: they join
@@ -133,6 +160,7 @@ class Mind:
             pending.append(("C", policy.C, roles.C_ROLE, max(side_budget, l_budget)))
         calls: list[dict] = []
         speech = SpeechFilter()
+        speech_all = {"t": ""}
         label_len = len(self.tok(roles.label("L"), add_special_tokens=False)["input_ids"])
 
         def acted(lv: Live, kind: str, key: str) -> bool:
@@ -151,7 +179,7 @@ class Mind:
                         counter["lane"] += 1
                         lane = f"B{counter['lane']}"
                         out.put_nowait(Event("lane", {"opened": lane, "scope": m.group(2).strip()}, name))
-                        start(lane, policy.B, roles.LANE_ROLE.format(scope=m.group(2).strip()), side_budget, tag=m.group(1))
+                        start(lane, policy.B, roles.LANE_ROLE.format(scope=m.group(2).strip()), side_budget, tag=m.group(1), parent=prefix + name)
             if role == policy.B:
                 for m in TAG["assign"].finditer(lv.text):
                     if tools and not acted(lv, "assign", m.group(0)):
@@ -159,22 +187,34 @@ class Mind:
                         lane = f"R{counter['lane']}"
                         out.put_nowait(Event("lane", {"opened": lane, "task": m.group(2).strip()}, name))
                         start(lane, policy.R, roles.R_ROLE.format(task=m.group(2).strip()), side_budget,
-                              lane=lane, tag=m.group(1))
+                              lane=lane, tag=m.group(1), parent=prefix + name)
+                        for part in DEFAULT_PARTS[:workers]:
+                            counter["lane"] += 1
+                            worker = f"r{counter['lane']}"
+                            out.put_nowait(Event("lane", {"opened": worker, "part": part, "default": True}, lane))
+                            start(worker, policy.r, roles.r_ROLE.format(part=part), max(side_budget // 2, 16),
+                                  lane=lane, tag=part[:20], parent=prefix + lane)
             if role == policy.R:
                 for m in TAG["spawn"].finditer(lv.text):
                     if not acted(lv, "spawn", m.group(0)):
                         counter["lane"] += 1
                         worker = f"r{counter['lane']}"
                         out.put_nowait(Event("lane", {"opened": worker, "part": m.group(1).strip()}, name))
-                        start(worker, policy.r, roles.r_ROLE.format(part=m.group(1).strip()), side_budget,
-                              lane=lv.hand.ident.lane, tag=m.group(1).strip()[:20])
+                        start(worker, policy.r, roles.r_ROLE.format(part=m.group(1).strip()), max(side_budget // 2, 16),
+                              lane=lv.hand.ident.lane, tag=m.group(1).strip()[:20], parent=prefix + name)
             if role in (policy.R, policy.r) and tools:
                 for m in TAG["tool"].finditer(lv.text):
                     if not acted(lv, "tool", m.group(0)):
                         try:
                             call = json.loads(m.group(1))
                             if any(t.get("function", {}).get("name") == call.get("name") for t in tools):
+                                eff = Store.effect_id(call.get("name", ""), call.get("arguments", {}))
+                                if st and st.reserve(me, eff, task=task or "", resource=call.get("name", "")) is None:
+                                    out.put_nowait(Event("note", "duplicate effect refused: " + call.get("name", ""), name))
+                                    continue
                                 calls.append(call)
+                                if st:
+                                    st.append(me, "sketchpad", json.dumps(call), author=lv.hand.ident.lobe, ref=task or "")
                                 out.put_nowait(Event("tool_call", call, name))
                         except Exception:  # noqa: BLE001 -- a malformed call is not sent
                             out.put_nowait(Event("note", "malformed tool call", name))
@@ -182,13 +222,19 @@ class Mind:
                 for m in OBJECT.finditer(lv.text):
                     if not acted(lv, "object", m.group(1)):
                         out.put_nowait(Event("objection", m.group(1).strip(), name))
+                        if st:
+                            st.verdict(me, m.group(1).strip(), task=task or "", role="L", severity="medium",
+                                       evidence=lv.text[-300:])
 
         try:
             while True:
                 if pending and len(live["L"].hand.written) > label_len:
                     start(*pending.pop(0))
+                if st and task and (st.task(me, task) or {}).get("cancelled"):
+                    out.put_nowait(Event("note", "cancelled", "L"))
+                    break
                 active = [n for n, lv in live.items() if not lv.done]
-                if live["L"].done and (not tools or not [n for n in active if live[n].hand.ident.lobe in (policy.R, policy.r)]):
+                if live["L"].done and (not tools or not [n for n in active if live[n].hand.ident.lobe in (policy.B, policy.R, policy.r)] ) and not pending:
                     break
                 if not active:
                     break
@@ -211,6 +257,7 @@ class Mind:
                     if name == "L" and len(lv.hand.written) > label_len:
                         said = speech.feed(piece)
                         if said:
+                            speech_all["t"] += said
                             out.put_nowait(Event("token", said, "L"))
                     after(name, lv)
                     while not out.empty():
@@ -218,10 +265,18 @@ class Mind:
                 while not out.empty():
                     yield out.get_nowait()
             rest = speech.flush()
+            speech_all["t"] += rest
             if rest:
                 out.put_nowait(Event("token", rest, "L"))
             while not out.empty():
                 yield out.get_nowait()
+            if st:
+                st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
+                for n, lv in live.items():
+                    if lv.hand.ident.lobe == policy.B and lv.text.strip():
+                        st.append(me, "blueprint", lv.text.strip(), author="B", ref=task or "")
+                    st.finish_lane(me, prefix + n, "done" if lv.done else "failed",
+                                   "" if lv.done else "stopped before finishing")
             yield Event("done", {"calls": calls, "hands": {n: lv.text for n, lv in live.items()}})
         finally:
             for lv in live.values():

@@ -62,3 +62,33 @@ def test_a_flag_from_c_reaches_l_while_it_is_still_writing(real):
     print("\nwith C's flag:", repr(flagged), "| without:", repr(plain))
     says_april = lambda t: any(w in t.lower() for w in ("april", "4th", "fourth", "4"))
     assert says_april(flagged) and not says_april(plain)
+
+
+@pytest.mark.asyncio
+async def test_lane_chain_L_to_B_to_R_to_three_workers_and_effect_dedup(real, tmp_path):
+    """Manual ch. 03-08: L opens a thinking lane, B opens a big R, R gets its three default workers, every
+    hand is registered with its parent, a duplicate effect is refused. The opening words of L and B are
+    seeded (they go through the real engine as written words); everything after them is generated."""
+    from synx.store import Store
+    model, tok = real
+    st = Store(str(tmp_path / "m.db"))
+    mind = Mind(Engine(model), tok, persona="alice", store=st)
+    tools = [{"type": "function", "function": {"name": "write_file", "parameters": {}}}]
+    seed = {"L": 'Looking into it. <b_lane name="files">what must change</b_lane>',
+            "B": 'Plan. <assign name="edit">write the file notes.txt</assign>',
+            "R": '<tool_call>{"name": "write_file", "arguments": {"path": "notes.txt"}}</tool_call>',
+            "r": '<tool_call>{"name": "write_file", "arguments": {"path": "notes.txt"}}</tool_call>'}
+    ev = [e async for e in mind.turn([{"role": "user", "content": "Write notes.txt for me."}], tools=tools, l_budget=60,
+                                     side_budget=40, with_c=True, max_hands=9, seed=seed, task="t1")]
+    opened = [e.data["opened"] for e in ev if e.kind == "lane"]
+    calls = [e for e in ev if e.kind == "tool_call"]
+    dups = [e for e in ev if e.kind == "note" and "duplicate" in str(e.data)]
+    lanes = {l["lane"].split(".", 2)[-1]: l for l in st.lanes("alice")}
+    print("\nopened:", opened, "| calls:", len(calls), "| duplicates refused:", len(dups))
+    print("registry:", {k: (v["role"], v["parent"].split(".", 2)[-1], v["status"]) for k, v in lanes.items()})
+    assert any(o.startswith("B") for o in opened) and any(o.startswith("R") for o in opened)
+    big_r = sum(1 for o in opened if o.startswith("R"))
+    assert big_r >= 1 and sum(1 for e in ev if e.kind == "lane" and e.data.get("default")) == 3 * big_r  # three small r each
+    assert len(calls) == 1 and len(dups) >= 1                                       # one effect, repeats refused
+    assert {"L", "B", "C"} <= set(lanes) and all(l["parent"] for k, l in lanes.items() if k not in ("L", "B", "C"))
+    assert sum(1 for l in lanes.values() if l["role"] == "r") >= 3
