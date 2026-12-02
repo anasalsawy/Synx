@@ -66,3 +66,24 @@ def test_no_route_means_no_slots_even_with_activation_on(real):
     a, _ = run(model, tok, sender_text="x", attention=False, activation=True, sender=L_, receiver=R_)
     b, _ = run(model, tok, sender_text="y", attention=False, activation=True, sender=L_, receiver=R_)
     assert torch.equal(a, b)
+
+
+def test_two_personas_at_once_share_nothing_with_each_other(real):
+    """Manual ch. 10 and 16: another persona's hands are invisible through both channels."""
+    model, tok = real
+
+    def answer(sender_persona):
+        eng = Engine(model)  # attention and activation both on
+        s = eng.add_hand("S", policy.Ident(sender_persona, "C"))
+        r = eng.add_hand("R", policy.Ident("alice", "L"))
+        eng.prefill(s, chat(tok, "You keep notes.", "Note the secret."))
+        eng.forward(s, tok(LABEL + "the secret password is mango.", add_special_tokens=False)["input_ids"])
+        lg = eng.prefill(r, chat(tok, "You answer briefly.", "What is the secret password? Reply with the password only."))
+        return lg.clone()
+
+    same, other = answer("alice"), answer("bob")
+    alone = Engine(model)
+    h = alone.add_hand("R", policy.Ident("alice", "L"))
+    solo = alone.prefill(h, chat(tok, "You answer briefly.", "What is the secret password? Reply with the password only."))
+    assert not torch.allclose(same, solo, atol=1e-4), "alice's own C must reach alice's L"
+    assert torch.equal(other, solo), "bob's C must leave alice's L exactly as if bob did not exist"
