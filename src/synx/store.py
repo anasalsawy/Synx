@@ -28,6 +28,10 @@ create table if not exists effects(persona text not null, effect text not null, 
 create table if not exists verdicts(id text primary key, persona text not null, role text, task text,
   requirement text, observation text not null, evidence text, severity text, confidence real,
   correction text, status text not null, ts real not null, delivered integer not null default 0);
+create table if not exists spawn_decisions(id text primary key, persona text not null, task text, big_r text,
+  record text not null, local real, global_score real, reward real, correct integer, ts real not null);
+create table if not exists training_examples(id text primary key, persona text not null, role text not null,
+  prompt text not null, completion text not null, reward real not null, source text, ts real not null, used_in text);
 create table if not exists tasks(id text primary key, persona text not null, status text not null,
   created real not null, updated real not null, cancelled integer not null default 0, events text not null default '[]');
 """
@@ -233,3 +237,53 @@ class Store:
         d = dict(r)
         d["events"] = json.loads(d["events"])
         return d
+
+    # ---- scored splitting decisions and training data (Adaptive Concurrency manual) -----------------
+    def record_spawn(self, persona: str, task: str, record: dict, scored: dict, *, prompt: str, completion: str) -> str:
+        """Keep the decision, its score, and the example that will train the responsible big R."""
+        self._who(persona)
+        did = "sd_" + uuid.uuid4().hex[:10]
+        with self._lock, self._conn() as c:
+            c.execute("insert into spawn_decisions values(?,?,?,?,?,?,?,?,?,?)",
+                      (did, persona, task, record["big_r"], json.dumps(scored), scored["local"], scored["global"],
+                       scored["reward"], None, time.time()))
+            c.execute("insert into training_examples values(?,?,?,?,?,?,?,?,NULL)",
+                      (did, persona, "R", prompt, completion, scored["reward"], "spawn:" + task, time.time()))
+        return did
+
+    def rescore_task(self, persona: str, task: str, *, correct: bool, global_score: float | None = None) -> int:
+        """An independent outcome (test result, labelled case) arrives: rescore that task's decisions."""
+        from . import scoring
+        self._who(persona)
+        n = 0
+        with self._lock, self._conn() as c:
+            rows = c.execute("select id, record from spawn_decisions where persona=? and task=?", (persona, task)).fetchall()
+            for r in rows:
+                old = json.loads(r["record"])
+                d = scoring.SpawnDecision(**old["decision"])
+                new = scoring.score(d, correct=correct,
+                                    global_score=(40.0 if correct else -40.0) if global_score is None else global_score)
+                c.execute("update spawn_decisions set record=?, local=?, global_score=?, reward=?, correct=? where id=?",
+                          (json.dumps(new), new["local"], new["global"], new["reward"], int(correct), r["id"]))
+                c.execute("update training_examples set reward=? where id=?", (new["reward"], r["id"]))
+                n += 1
+        return n
+
+    def examples(self, persona: str, role: str = "R", *, only_unused: bool = False) -> list[dict]:
+        self._who(persona)
+        q = "select * from training_examples where persona=? and role=?" + (" and used_in is null" if only_unused else "")
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(q + " order by ts", (persona, role))]
+
+    def mark_used(self, persona: str, ids: list[str], version: str) -> None:
+        self._who(persona)
+        with self._lock, self._conn() as c:
+            for i in ids:
+                c.execute("update training_examples set used_in=? where persona=? and id=?", (version, persona, i))
+
+    def spawn_decisions(self, persona: str, task: str = "") -> list[dict]:
+        self._who(persona)
+        with self._conn() as c:
+            q = "select * from spawn_decisions where persona=?" + (" and task=?" if task else "")
+            rows = c.execute(q, (persona, task) if task else (persona,)).fetchall()
+        return [{**dict(r), "record": json.loads(r["record"])} for r in rows]

@@ -65,8 +65,8 @@ def test_a_flag_from_c_reaches_l_while_it_is_still_writing(real):
 
 
 @pytest.mark.asyncio
-async def test_lane_chain_L_to_B_to_R_to_three_workers_and_effect_dedup(real, tmp_path):
-    """Manual ch. 03-08: L opens a thinking lane, B opens a big R, R gets its three default workers, every
+async def test_lane_chain_L_to_B_to_R_to_its_first_worker_and_effect_dedup(real, tmp_path):
+    """Manual ch. 03-08: L opens a thinking lane, B opens a big R, R starts with one worker, every
     hand is registered with its parent, a duplicate effect is refused. The opening words of L and B are
     seeded (they go through the real engine as written words); everything after them is generated."""
     from synx.store import Store
@@ -88,7 +88,13 @@ async def test_lane_chain_L_to_B_to_R_to_three_workers_and_effect_dedup(real, tm
     print("registry:", {k: (v["role"], v["parent"].split(".", 2)[-1], v["status"]) for k, v in lanes.items()})
     assert any(o.startswith("B") for o in opened) and any(o.startswith("R") for o in opened)
     big_r = sum(1 for o in opened if o.startswith("R"))
-    assert big_r >= 1 and sum(1 for e in ev if e.kind == "lane" and e.data.get("default")) == 3 * big_r  # three small r each
+    assert big_r >= 1 and sum(1 for e in ev if e.kind == "lane" and e.data.get("default")) == 1 * big_r  # every big R starts with exactly one small r
     assert len(calls) == 1 and len(dups) >= 1                                       # one effect, repeats refused
     assert {"L", "B", "C"} <= set(lanes) and all(l["parent"] for k, l in lanes.items() if k not in ("L", "B", "C"))
-    assert sum(1 for l in lanes.values() if l["role"] == "r") >= 3
+    assert sum(1 for l in lanes.values() if l["role"] == "r") >= big_r
+    # Adaptive Concurrency: every big R's splitting decision is on record with its score and training example
+    sd = st.spawn_decisions("alice")
+    print("spawn decisions:", [(x["record"]["decision"]["big_r"].split(".", 2)[-1], x["record"]["decision"]["workers"],
+                                 round(x["reward"], 1)) for x in sd])
+    assert len(sd) == big_r and all(x["record"]["decision"]["initial_workers"] == 1 for x in sd)
+    assert len(st.examples("alice")) == big_r

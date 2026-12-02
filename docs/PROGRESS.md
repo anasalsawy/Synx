@@ -71,3 +71,19 @@ layout unchanged; peers read as they stood at the step's start). Test: each hand
 Suite: 21 passed. Latency on CPU (0.6B, 2 threads), alone vs with B and C: inter-token 128 ms -> 408 ms (was 619 ms
 before batching); TTFT 0.69 s -> 2.5 s (B and C prompts are read before L's second word). Still short of the solo
 target on this hardware; CPU matmuls grow with batch size, so the GPU measurement (needs approval) decides.
+
+## M6 (2026-12-02): Adaptive Concurrency manual
+Spec changed: every assignment starts with ONE small r (not three); the big R adds workers itself, no fixed count;
+C objects to missed or wasteful splitting; the score trains the responsible big R through LoRA, every turn, behind a gate.
+Built: runtime starts one worker per big R; C_ROLE/R_ROLE carry the new rule; `scoring.py` (decision record: initial
+workers, feasible alternatives, overlap, dependencies, capacity, completion; correctness is a gate; illustrative
+coefficients are parameters); store keeps decisions and training examples, rescored when an independent outcome
+arrives; `learning.py` Learner: after each turn, a few LoRA steps on a shadow that shares the base tensors, promoted
+live only through the gate (own lesson moved the right way, held-out good-vs-bad gap not worse, ordinary text within
+5%), versioned per persona, atomic swap, rollback to baseline exact; API hands each finished turn to it off the
+serving path (`create_app(..., learner=...)`).
+Run on Qwen3-0.6B CPU: a real turn's decision was promoted; a poisoned lesson was refused with live weights untouched;
+a too-large step was refused until the step size was lowered (lr 5e-5); rollback restored baseline logits exactly.
+Not done: the learner is not yet switched on by server.py (needs the shadow/training worker on the GPU host and your
+budget approval); per-persona adapters applied to one shared model serving several personas at once (the adapter is
+process-wide today); V/images, Embedder; GPU latency measurement.

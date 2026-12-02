@@ -1,6 +1,6 @@
 # Synx: read first
 
-1. The manual `docs/manual/Synax_By_SAWII_Revised.pdf` (text: `.txt`) is the specification. Chapter 06
+1. The manuals `docs/manual/Synax_By_SAWII_Revised.pdf` and `docs/manual/Synax_By_SAWII_Adaptive_Concurrency.pdf` (text: `.txt`; the second supersedes the first on workers: one small r to start, no fixed count, scored, learned) are the specification. Chapter 06
    ("Binding connectivity specification") and Chapter 17 (Constitution) outrank any convenience.
 2. This repository is built from the manual alone. Nothing is brought over from `synax` or
    `sawii-persona`.

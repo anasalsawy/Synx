@@ -3,6 +3,7 @@ authenticates and translates; it does not orchestrate the mind. One persona per 
 persona share, nothing crosses personas."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -21,11 +22,18 @@ def keys_from_env() -> dict[str, str]:
     return {k: p for k, p in (x.split(":", 1) for x in pairs)}
 
 
-def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Store | None = None) -> FastAPI:
+def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Store | None = None,
+               learner=None) -> FastAPI:
     app = FastAPI(title="Synx")
     store = store if store is not None else Store.from_env()  # no memory configured -> fails loudly at start
     keys = keys if keys is not None else keys_from_env()
     minds: dict[str, Mind] = {}
+
+    async def learn(persona: str) -> None:
+        """After the response is done: the turn's scored decision updates the adapter, behind the gate. Off the
+        serving path (a thread), so the person never waits for it."""
+        if learner is not None:
+            await asyncio.to_thread(learner.after_turn, persona, store)
 
     def persona_of(authorization: str | None) -> str:
         token = (authorization or "").removeprefix("Bearer ").strip()
@@ -176,6 +184,7 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
                     elif ev.kind in ("lane", "objection", "tool_call", "note"):
                         store.task_event(persona, tid, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
                 store.finish_task(persona, tid, "done")
+                asyncio.ensure_future(learn(persona))
                 if calls:
                     yield "data: " + json.dumps(chunk({"tool_calls": tool_calls(calls)})) + "\n\n"
                 yield "data: " + json.dumps(chunk({}, "tool_calls" if calls else "stop")) + "\n\n"
@@ -191,6 +200,7 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
             elif ev.kind in ("lane", "objection", "tool_call", "note"):
                 store.task_event(persona, tid, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
         store.finish_task(persona, tid, "done")
+        asyncio.ensure_future(learn(persona))
         message = {"role": "assistant", "content": text or None}
         if calls:
             message["tool_calls"] = tool_calls(calls)

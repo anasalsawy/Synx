@@ -19,6 +19,7 @@ from typing import AsyncIterator
 
 from . import policy, roles
 from .engine import Engine, Hand
+from . import scoring
 from .store import Store
 
 TAG = {"b_lane": re.compile(r"<b_lane name=\"([^\"]*)\">(.*?)</b_lane>", re.S),
@@ -28,12 +29,11 @@ TAG = {"b_lane": re.compile(r"<b_lane name=\"([^\"]*)\">(.*?)</b_lane>", re.S),
 OBJECT = re.compile(r"^\s*OBJECT:\s*(.+)$", re.M)
 
 
-# Ch. 08: three small r per task is the established default, not a maximum and not a requirement to
-# invent three side effects: with nothing better said they prepare, verify and try an alternative.
-DEFAULT_WORKERS = 3
-DEFAULT_PARTS = ("carry out the part of the task that changes something",
-                 "prepare and check what the task needs, read-only",
-                 "work out an alternative way and compare it")
+# Adaptive Concurrency manual: every assignment starts with ONE small r; the big R adds workers itself, when
+# independent work can finish faster, with no fixed count and no waiting. C objects to missed or wasteful
+# splitting and the result is scored (scoring.py) and trains the responsible big R.
+DEFAULT_WORKERS = 1
+DEFAULT_PARTS = ("carry out the assignment",)
 
 
 class SpeechFilter:
@@ -86,6 +86,8 @@ class Live:
     queue: list = field(default_factory=list)  # forced tokens (the label) before it writes freely
     done: bool = False
     next_id: int | None = None
+    steps: list = field(default_factory=list)   # the rounds in which this hand wrote a token
+    role_text: str = ""
 
 
 class Mind:
@@ -113,6 +115,34 @@ class Mind:
     def prompt_ids(self, conv: str, role_text: str) -> list[int]:
         text = conv + f"<|im_start|>system\n{role_text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    def _record_splits(self, st, task, live, objections, max_hands, limited, conv) -> None:
+        """Each big R is accountable for how many small r it ran: keep the decision, its score and the training
+        example (Adaptive Concurrency manual). The correctness of the result arrives later and rescores it."""
+        under = [o for o in objections if re.search(r"parallel|independent|one at a time|serial|sequential|missed", o, re.I)]
+        over = [o for o in objections if re.search(r"unnecessary|idle|nothing useful|wasteful|too many", o, re.I)]
+        label_len = len(self.tok(roles.label("r"), add_special_tokens=False)["input_ids"])
+        for rname, rlv in live.items():
+            if rlv.hand.ident.lobe != policy.R:
+                continue
+            lane = rlv.hand.ident.lane
+            ws = [lv for lv in live.values() if lv.hand.ident.lobe == policy.r and lv.hand.ident.lane == lane]
+            useful = [lv for lv in ws if lv.seen or len(lv.hand.written) > label_len + 8]
+            rounds: dict[int, int] = {}
+            for lv in ws:
+                for r in lv.steps:
+                    rounds[r] = rounds.get(r, 0) + 1
+            overlap = (sum(1 for n in rounds.values() if n > 1) / len(rounds)) if rounds else 0.0
+            d = scoring.SpawnDecision(
+                big_r=self.persona + "." + rname, initial_workers=1, workers=len(ws), useful_workers=len(useful),
+                feasible_parallel=max(len(ws), 1) + (1 if under else 0) - (1 if over and len(ws) > 1 else 0),
+                overlap=overlap, capacity=max_hands, capacity_limited=bool(limited),
+                completion_steps=(max((max(lv.steps) for lv in ws if lv.steps), default=0)
+                                  - min((min(lv.steps) for lv in ws if lv.steps), default=0)),
+                objections=under + over)
+            sc = scoring.score(d, correct=None)  # no independent outcome yet: no correctness credit
+            st.record_spawn(self.persona, task, {"big_r": d.big_r}, sc, prompt=rlv.role_text[:1500] + "\n" + conv[-800:],
+                            completion=rlv.text)
 
     # ---- the turn ----------------------------------------------------------------------------------
     async def turn(self, messages: list[dict], *, tools: list[dict] | None = None, l_budget: int = 200,
@@ -149,18 +179,20 @@ class Mind:
         prefix = f"{self.persona}.T{self._turns}."
         live: dict[str, Live] = {}
         out: asyncio.Queue = asyncio.Queue()
-        counter = {"lane": 0}
+        counter = {"lane": 0, "round": 0, "limited": 0}
+        objections: list[str] = []
 
         def start(name: str, lobe: str, role_text: str, budget: int, lane: str | None = None, tag: str = "",
                   parent: str = "") -> None:
             if name in live or len(live) >= max_hands:
                 out.put_nowait(Event("note", f"no room for {name}", name))
                 if st:  # ch. 07: a limit is recorded; the mind never claims every lane ran
-                    st.append(me, "sketchpad", f"capacity limit: {name} did not start (max {max_hands} hands)",
+                    counter["limited"] += 1
+                st.append(me, "sketchpad", f"capacity limit: {name} did not start (max {max_hands} hands)",
                               author="runtime", ref=task or "")
                 return
             hand = self.engine.add_hand(prefix + name, policy.Ident(self.persona, lobe, lane))
-            lv = Live(hand, budget)
+            lv = Live(hand, budget, role_text=role_text)
             lv.next_id = int(self.engine.prefill(hand, self.prompt_ids(conv, role_text)).argmax())
             opening = roles.label(lobe, tag) + (seed or {}).get(lobe, "")
             lv.queue = self.tok(opening, add_special_tokens=False)["input_ids"]
@@ -246,6 +278,7 @@ class Mind:
                 for m in OBJECT.finditer(lv.text):
                     if not acted(lv, "object", m.group(1)):
                         out.put_nowait(Event("objection", m.group(1).strip(), name))
+                        objections.append(m.group(1).strip())
                         if st:
                             st.verdict(me, m.group(1).strip(), task=task or "", role="L", severity="medium",
                                        evidence=lv.text[-300:])
@@ -263,6 +296,7 @@ class Mind:
                 if not active:
                     break
                 stepping = []
+                counter["round"] += 1
                 for name in list(active):
                     lv = live[name]
                     if lv.done:
@@ -275,6 +309,7 @@ class Mind:
                             lv.done = True
                             continue
                     lv.text += self.tok.decode([tok_id])
+                    lv.steps.append(counter["round"])
                     stepping.append((name, lv, tok_id))
                 if stepping:
                     # every hand writes its token in ONE batched pass: the step costs about the same for one
@@ -298,6 +333,7 @@ class Mind:
             while not out.empty():
                 yield out.get_nowait()
             if st:
+                self._record_splits(st, task or "", live, objections, max_hands, counter["limited"], conv)
                 st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
                 for n, lv in live.items():
                     if lv.hand.ident.lobe == policy.B and lv.text.strip():
