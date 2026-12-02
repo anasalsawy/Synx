@@ -262,6 +262,7 @@ class Mind:
                     break
                 if not active:
                     break
+                stepping = []
                 for name in list(active):
                     lv = live[name]
                     if lv.done:
@@ -273,19 +274,21 @@ class Mind:
                         if tok_id in self.eos or len(lv.hand.written) >= lv.budget:
                             lv.done = True
                             continue
-                    piece = self.tok.decode([tok_id])
-                    lv.text += piece
-                    # a hand's tokens are fed (written) now; its logits choose its next token
-                    logits = await asyncio.to_thread(self.engine.forward, lv.hand, [tok_id])
-                    lv.next_id = int(logits.argmax())
-                    if name == "L" and len(lv.hand.written) > label_len:
-                        said = speech.feed(piece)
-                        if said:
-                            speech_all["t"] += said
-                            out.put_nowait(Event("token", said, "L"))
-                    after(name, lv)
-                    while not out.empty():
-                        yield out.get_nowait()
+                    lv.text += self.tok.decode([tok_id])
+                    stepping.append((name, lv, tok_id))
+                if stepping:
+                    # every hand writes its token in ONE batched pass: the step costs about the same for one
+                    # hand or for six, so L is not slowed by the hands beside it
+                    logits = await asyncio.to_thread(self.engine.forward_batch, [lv.hand for _, lv, _ in stepping],
+                                                     [t for _, _, t in stepping])
+                    for (name, lv, tok_id), lg in zip(stepping, logits):
+                        lv.next_id = int(lg.argmax())
+                        if name == "L" and len(lv.hand.written) > label_len:
+                            said = speech.feed(self.tok.decode([tok_id]))
+                            if said:
+                                speech_all["t"] += said
+                                out.put_nowait(Event("token", said, "L"))
+                        after(name, lv)
                 while not out.empty():
                     yield out.get_nowait()
             rest = speech.flush()

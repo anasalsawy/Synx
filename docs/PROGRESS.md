@@ -64,3 +64,10 @@ are stepped one after another, so L's step waits for the others. Fix needed: bat
 and measure on the target GPU (needs approval). Not claimed solved.
 Still not built: V/images, Embedder, learning/adapters (ch. 12), GPU deployment, tags generated freely by a small
 model (only seeded openings tested), B-R explicit dialogue beyond attention, lane scheduler for conflicting writes.
+
+## M5 (2026-12-02): batched decode step
+`Engine.forward_batch`: all hands step in one pass (projections and MLP once over all hands; each hand's attention
+layout unchanged; peers read as they stood at the step's start). Test: each hand's logits equal `forward`'s.
+Suite: 21 passed. Latency on CPU (0.6B, 2 threads), alone vs with B and C: inter-token 128 ms -> 408 ms (was 619 ms
+before batching); TTFT 0.69 s -> 2.5 s (B and C prompts are read before L's second word). Still short of the solo
+target on this hardware; CPU matmuls grow with batch size, so the GPU measurement (needs approval) decides.

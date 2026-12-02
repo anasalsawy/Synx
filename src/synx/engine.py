@@ -160,6 +160,79 @@ class Engine:
             hand.ids.extend(ids)
             return self.model.lm_head(self.lm.norm(x))[0, -1]
 
+    @torch.no_grad()
+    def forward_batch(self, hands: list, tokens: list) -> list:
+        """One decode step for several hands in ONE pass: the projections and the MLP of every layer run
+        once over all of them (this is where a step's cost is), while each hand's attention keeps its own
+        layout exactly as in ``forward``. All hands step together, so each reads its peers as they stood
+        at the start of the step. Returns one logits vector per hand."""
+        with self.lock:
+            B = len(hands)
+            plans = []
+            for hand, tk in zip(hands, tokens):
+                n0, t0 = len(hand.ids), max(hand.prompt_len - 1, 0)
+                peers = ([p for p in self.hands.values() if p is not hand and policy.can_attend(hand.ident, p.ident)]
+                         if self.attention else [])
+                peers = [(p, len(p.ids) - p.prompt_len) for p in peers if len(p.ids) > p.prompt_len]
+                senders = ([p for p in self.hands.values() if p is not hand and policy.can_inject(p.ident, hand.ident)]
+                           if self.activation else [])
+                snap = [list(p.states) for p in senders]  # states as they stand at the start of the step
+                plans.append((n0, t0, peers, senders, snap, sum(m for _, m in peers)))
+            x = self.lm.embed_tokens(torch.tensor([[t] for t in tokens]))  # [B,1,H]
+            rep = self.n_heads // self.n_kv
+            for li, layer in enumerate(self.layers):
+                attn = layer.self_attn
+                incoming = x[:, 0]
+                h = layer.input_layernorm(x)
+                q = attn.q_norm(attn.q_proj(h).view(B, 1, self.n_heads, self.d)).transpose(1, 2)
+                k = attn.k_norm(attn.k_proj(h).view(B, 1, self.n_kv, self.d)).transpose(1, 2)
+                v = attn.v_proj(h).view(B, 1, self.n_kv, self.d).transpose(1, 2)
+                outs = []
+                for b, hand in enumerate(hands):
+                    n0, t0, peers, senders, snap, M = plans[b]
+                    Kb = k[b] if hand.K[li] is None else torch.cat([hand.K[li], k[b]], dim=1)
+                    Vb = v[b] if hand.V[li] is None else torch.cat([hand.V[li], v[b]], dim=1)
+                    N = Kb.shape[1]
+                    own_idx = torch.arange(N)
+                    keys = [self._rope(Kb, own_idx + M * (own_idx >= t0))]
+                    vals = [Vb]
+                    reads = bool(n0 >= t0)
+                    masks = [(own_idx <= n0)[None, :]]
+                    at = t0
+                    for p, m in peers:
+                        pk, pv = p.K[li][:, p.prompt_len:p.prompt_len + m], p.V[li][:, p.prompt_len:p.prompt_len + m]
+                        keys.append(self._rope(pk, at + torch.arange(m)))
+                        vals.append(pv)
+                        masks.append(torch.full((1, m), reads))
+                        at += m
+                    for si, sdr in enumerate(senders):
+                        st = snap[si][li]
+                        if st is None or st.shape[0] == 0:
+                            continue
+                        n = st.shape[0]
+                        sx = layer.input_layernorm(st[None])
+                        sk = attn.k_norm(attn.k_proj(sx).view(1, n, self.n_kv, self.d)).transpose(1, 2)[0]
+                        sv = attn.v_proj(sx).view(1, n, self.n_kv, self.d).transpose(1, 2)[0]
+                        keys.append(self._rope(sk, t0 + M - n + torch.arange(n)))
+                        vals.append(sv)
+                        masks.append(torch.full((1, n), reads))
+                    K_all = torch.cat(keys, dim=1).repeat_interleave(rep, dim=0)
+                    V_all = torch.cat(vals, dim=1).repeat_interleave(rep, dim=0)
+                    qb = self._rope(q[b], torch.tensor([n0 + M * int(n0 >= t0)]))
+                    o = F.scaled_dot_product_attention(qb[None], K_all[None], V_all[None],
+                                                       attn_mask=torch.cat(masks, dim=1)[None, None])
+                    outs.append(o[0].transpose(0, 1).reshape(1, self.n_heads * self.d))
+                    hand.K[li], hand.V[li] = Kb, Vb  # peers read start-of-step lengths, so storing now is safe
+                x = x + attn.o_proj(torch.stack(outs))
+                x = x + layer.mlp(layer.post_attention_layernorm(x))
+                for b, hand in enumerate(hands):
+                    keep = incoming[b:b + 1] if hand.states[li] is None else torch.cat([hand.states[li], incoming[b:b + 1]], 0)
+                    hand.states[li] = keep[-SLOTS:].detach().clone()
+            for hand, tk in zip(hands, tokens):
+                hand.ids.append(tk)
+            logits = self.model.lm_head(self.lm.norm(x))[:, 0]
+            return [logits[b] for b in range(B)]
+
     def prefill(self, hand: Hand, ids: list) -> torch.Tensor:
         """Read a role prompt (private). Its last token is run as an ordinary step, after the others,
         so that it - and so the first word the hand writes - already reads what peers have written."""
