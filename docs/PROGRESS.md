@@ -53,3 +53,14 @@ Still not built/verified: tool results returning into a running lane across requ
 tags by a small model; V (images); Embedder; Responses adapter; late-correction wording by L verified only by
 storage and delivery, not behaviour; GPU deployment and latency measurements (need approval).
 Decisions the manual leaves open and I chose: tag syntax, the "Note from X:" label, 4 slots, SQLite.
+
+## M4 (2026-12-02): Responses adapter, tool-result return, capacity record, latency
+Added: /v1/responses (messages, function calls, function_call_output, streaming; unsupported options rejected),
+tool results returning settle their effect and resume execution from the durable Blueprint/Sketchpad, capacity limits
+recorded on the Sketchpad. Full suite: 20 passed (Qwen3-0.6B, CPU).
+Measured (tools/latency.py, CPU float32, 2 threads, 0.6B): L alone TTFT 0.73 s, inter-token 133 ms; with B 2.41 s /
+373 ms; with B and C 2.36 s / 619 ms. This MISSES the manual's solo-equivalent L target on this hardware: hands
+are stepped one after another, so L's step waits for the others. Fix needed: batch the hands' steps in one forward
+and measure on the target GPU (needs approval). Not claimed solved.
+Still not built: V/images, Embedder, learning/adapters (ch. 12), GPU deployment, tags generated freely by a small
+model (only seeded openings tested), B-R explicit dialogue beyond attention, lane scheduler for conflicting writes.

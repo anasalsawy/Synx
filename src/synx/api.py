@@ -66,6 +66,78 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
     async def lanes(authorization: str | None = Header(default=None)):
         return {"lanes": store.lanes(persona_of(authorization))}
 
+    def items_to_messages(body: dict) -> list[dict]:
+        msgs = []
+        if body.get("instructions"):
+            msgs.append({"role": "system", "content": body["instructions"]})
+        inp = body.get("input")
+        if isinstance(inp, str):
+            msgs.append({"role": "user", "content": inp})
+        for it in inp if isinstance(inp, list) else []:
+            kind = it.get("type", "message")
+            if kind == "message":
+                c = it.get("content")
+                if isinstance(c, list):
+                    c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+                msgs.append({"role": it.get("role", "user"), "content": c or ""})
+            elif kind == "function_call_output":
+                msgs.append({"role": "tool", "tool_call_id": it.get("call_id", ""), "content": str(it.get("output", ""))})
+            else:
+                raise HTTPException(status_code=400, detail=f"input item type {kind} is not supported")
+        return msgs
+
+    @app.post("/v1/responses")
+    async def responses(body: dict, authorization: str | None = Header(default=None)):
+        persona = persona_of(authorization)
+        for k in ("previous_response_id", "background"):
+            if body.get(k):
+                raise HTTPException(status_code=400, detail=f"{k} is not supported")
+        messages = items_to_messages(body)
+        if not messages:
+            raise HTTPException(status_code=400, detail="input required")
+        tools = [{"type": "function", "function": {"name": t.get("name"), "parameters": t.get("parameters", {})}}
+                 for t in body.get("tools") or [] if t.get("type") == "function"] or None
+        tid, rid = store.new_task(persona), "resp_" + uuid.uuid4().hex[:12]
+        mind = mind_for(persona)
+
+        async def run():
+            async for ev in mind.turn(messages, tools=tools, l_budget=int(body.get("max_output_tokens") or 200), task=tid):
+                if ev.kind in ("lane", "objection", "tool_call", "note"):
+                    store.task_event(persona, tid, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
+                yield ev
+            store.finish_task(persona, tid, "done")
+
+        def output(text, calls):
+            out = [{"type": "message", "id": "msg_" + rid[5:], "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text}]}] if text else []
+            out += [{"type": "function_call", "id": "fc_" + c["effect"][:10], "call_id": "call_" + c["effect"][:10],
+                     "name": c["name"], "arguments": json.dumps(c.get("arguments", {})), "status": "completed"}
+                    for c in calls]
+            return out
+
+        if body.get("stream"):
+            async def sse():
+                def e(name, data):
+                    return f"event: {name}\ndata: " + json.dumps({"type": name, **data}) + "\n\n"
+                yield e("response.created", {"response": {"id": rid, "status": "in_progress"}})
+                text, calls = "", []
+                async for ev in run():
+                    if ev.kind == "token":
+                        text += ev.data
+                        yield e("response.output_text.delta", {"delta": ev.data})
+                    elif ev.kind == "done":
+                        calls = ev.data["calls"]
+                yield e("response.completed", {"response": {"id": rid, "status": "completed", "output": output(text, calls)}})
+            return StreamingResponse(sse(), media_type="text/event-stream", headers={"x-synx-task": tid})
+        text, calls = "", []
+        async for ev in run():
+            if ev.kind == "token":
+                text += ev.data
+            elif ev.kind == "done":
+                calls = ev.data["calls"]
+        return JSONResponse(headers={"x-synx-task": tid}, content={
+            "id": rid, "object": "response", "status": "completed", "model": "synx", "output": output(text, calls)})
+
     @app.get("/v1/models")
     async def models(authorization: str | None = Header(default=None)):
         persona_of(authorization)
@@ -88,7 +160,7 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
         def tool_calls(calls):
-            return [{"index": i, "id": "call_" + uuid.uuid4().hex[:10], "type": "function",
+            return [{"index": i, "id": "call_" + c.get("effect", uuid.uuid4().hex)[:10], "type": "function",
                      "function": {"name": c["name"], "arguments": json.dumps(c.get("arguments", {}))}}
                     for i, c in enumerate(calls)]
 

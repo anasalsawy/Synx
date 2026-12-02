@@ -130,6 +130,20 @@ class Mind:
                 messages = list(messages) + [{"role": "system", "content": "Late correction from C about an earlier "
                     "answer; say so plainly if it was wrong: " + " | ".join(v["observation"] for v in late)}]
                 st.mark_delivered(me, [v["id"] for v in late])
+        resumed = None
+        if st:  # a returned result settles the effect it belongs to (the id is derived from the effect)
+            for m in messages:
+                if m.get("role") == "tool" and str(m.get("tool_call_id", "")).startswith("call_"):
+                    st.settle_prefix(me, str(m["tool_call_id"])[5:],
+                                     "failed" if str(m.get("content", "")).lower().startswith("error") else "committed",
+                                     str(m.get("content", ""))[:300])
+        if st and tools and messages and messages[-1].get("role") == "tool":
+            # ch. 13: a client ran the tool and sent the result back; execution continues from the durable
+            # Blueprint and Sketchpad, not from anything a worker kept in memory.
+            plan = [e["content"] for e in st.snapshot(me, "blueprint")][-3:]
+            done = [e["content"] for e in st.snapshot(me, "sketchpad")][-6:]
+            resumed = ("Execution resumes after a tool result arrived. Strategy so far: " + " / ".join(plan)
+                       + ". Calls already made: " + " / ".join(done) + ". Use the new result, then finish or call again.")
         conv = self.conversation(messages)
         self._turns += 1
         prefix = f"{self.persona}.T{self._turns}."
@@ -141,6 +155,9 @@ class Mind:
                   parent: str = "") -> None:
             if name in live or len(live) >= max_hands:
                 out.put_nowait(Event("note", f"no room for {name}", name))
+                if st:  # ch. 07: a limit is recorded; the mind never claims every lane ran
+                    st.append(me, "sketchpad", f"capacity limit: {name} did not start (max {max_hands} hands)",
+                              author="runtime", ref=task or "")
                 return
             hand = self.engine.add_hand(prefix + name, policy.Ident(self.persona, lobe, lane))
             lv = Live(hand, budget)
@@ -153,6 +170,12 @@ class Mind:
                                  objective=role_text[:200], reason="opened by " + (parent or "the request"))
 
         start("L", policy.L, roles.L_ROLE, l_budget)
+        if resumed:
+            counter["lane"] += 1
+            lane = f"R{counter['lane']}"
+            out.put_nowait(Event("lane", {"opened": lane, "resumed": True}, "L"))
+            start(lane, policy.R, roles.R_ROLE.format(task=resumed), side_budget, lane=lane, tag="resumed",
+                  parent=prefix + "L")
         # B and C start with L, but L is never held up by their reading of the conversation: they join
         # as soon as L has its first word (on one small device their prompts are read in turn).
         pending = [("B", policy.B, roles.B_ROLE, side_budget)]
@@ -212,6 +235,7 @@ class Mind:
                                 if st and st.reserve(me, eff, task=task or "", resource=call.get("name", "")) is None:
                                     out.put_nowait(Event("note", "duplicate effect refused: " + call.get("name", ""), name))
                                     continue
+                                call["effect"] = eff
                                 calls.append(call)
                                 if st:
                                     st.append(me, "sketchpad", json.dumps(call), author=lv.hand.ident.lobe, ref=task or "")

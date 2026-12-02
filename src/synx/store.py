@@ -152,6 +152,14 @@ class Store:
             c.execute("update effects set status=?, evidence=? where persona=? and effect=?",
                       (status, evidence, persona, effect))
 
+    def settle_prefix(self, persona: str, prefix: str, status: str, evidence: str = "") -> None:
+        self._who(persona)
+        if len(prefix) < 8:
+            return
+        with self._lock, self._conn() as c:
+            c.execute("update effects set status=?, evidence=? where persona=? and effect like ? and status in "
+                      "('reserved','unknown')", (status, evidence, persona, prefix + "%"))
+
     def effect(self, persona: str, effect: str) -> dict | None:
         self._who(persona)
         with self._conn() as c:

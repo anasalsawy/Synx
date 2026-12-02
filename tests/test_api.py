@@ -63,3 +63,31 @@ def test_no_memory_configured_is_loud(real, monkeypatch):
     monkeypatch.delenv("SYNX_DB", raising=False)
     with pytest.raises(Exception, match="SYNX_DB"):
         create_app(Engine(model), tok, keys={})
+
+
+@pytest.mark.asyncio
+async def test_responses_adapter_and_tool_result_round_trip(real, tmp_path):
+    """Ch. 13: Responses adapter; a tool call goes out, the client's result comes back, the effect settles and
+    execution resumes from the durable record."""
+    model, tok = real
+    st = Store(str(tmp_path / "m.db"))
+    app = create_app(Engine(model), tok, keys={"ka": "alice"}, store=st)
+    A = {"Authorization": "Bearer ka"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=600) as http:
+        r = await http.post("/v1/responses", json={"input": "Say hello in one word.", "max_output_tokens": 15}, headers=A)
+        out = r.json()
+        assert r.status_code == 200 and out["output"][0]["content"][0]["text"].strip()
+        assert (await http.post("/v1/responses", json={"input": "x", "previous_response_id": "r"}, headers=A)).status_code == 400
+        assert (await http.post("/v1/responses", json={"input": [{"type": "reasoning"}]}, headers=A)).status_code == 400
+        # a tool call that came out earlier is settled by the result the client sends back
+        eff = st.effect_id("write_file", {"path": "a.txt"})
+        assert st.reserve("alice", eff)
+        st.append("alice", "blueprint", "write a.txt", author="B")
+        call_id = "call_" + eff[:10]
+        tools = [{"type": "function", "function": {"name": "write_file", "parameters": {}}}]
+        msgs = [{"role": "user", "content": "write a.txt"}, {"role": "tool", "tool_call_id": call_id, "content": "ok, written"}]
+        r2 = await http.post("/v1/chat/completions", json={"messages": msgs, "tools": tools, "max_tokens": 20}, headers=A)
+        assert r2.status_code == 200
+        assert st.effect("alice", eff)["status"] == "committed"
+        lanes = (await http.get("/v1/synx/lanes", headers=A)).json()["lanes"]
+        assert any("resumed" in (l["responsibility"] or "") for l in lanes)
