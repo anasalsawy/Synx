@@ -1,0 +1,14 @@
+[project]
+name = "synx"
+version = "0.1.0"
+description = "Synax: a distributed artificial mind (built from the owner's manual)"
+requires-python = ">=3.10"
+dependencies = ["torch", "transformers"]
+
+[project.optional-dependencies]
+api = ["fastapi", "uvicorn"]
+test = ["pytest", "pytest-asyncio", "httpx"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src"]
