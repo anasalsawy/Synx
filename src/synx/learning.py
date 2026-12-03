@@ -282,11 +282,18 @@ class Learner:
                 out.append(role)
         return out
 
-    def after_turn(self, persona: str, store) -> dict | None:
+    def after_turn(self, persona: str, store, idle=None) -> dict | None:
+        """Learn from this persona's unused lessons, one role at a time. ``idle()`` is asked between roles: when a
+        turn is being served the rest waits (its lessons stay unused for the next round), so learning never
+        competes with a person waiting for an answer."""
         roles = [r for r in self.ROLES if r in store.roles_with_lessons(persona)]
         if not roles:
             return None
-        res = {role: self._learn_role(persona, role, store) for role in roles}
+        res = {}
+        for role in roles:
+            if idle is not None and not idle():
+                break
+            res[role] = self._learn_role(persona, role, store)
         return {"persona": persona, "roles": res}
 
     def _learn_role(self, persona: str, role: str, store) -> dict:

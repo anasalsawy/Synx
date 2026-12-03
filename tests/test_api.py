@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -43,6 +44,10 @@ async def test_memory_tasks_and_isolation_through_the_api(real, tmp_path):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=300) as http:
         r = await http.post("/v1/chat/completions", json=body, headers=A)
         tid = r.headers["x-synx-task"]
+        for _ in range(600):  # the answer has been delivered; B, C and the learner finish on their own lifecycle
+            if (await http.get(f"/v1/synx/tasks/{tid}", headers=A)).json()["status"] == "done":
+                break
+            await asyncio.sleep(0.5)
         assert (await http.get(f"/v1/synx/tasks/{tid}", headers=A)).json()["status"] == "done"
         assert (await http.get(f"/v1/synx/tasks/{tid}", headers=B)).status_code == 404          # not bob's
         assert (await http.post(f"/v1/synx/tasks/{tid}/cancel", headers=B)).status_code == 404

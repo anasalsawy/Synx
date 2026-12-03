@@ -13,16 +13,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 import re
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
 from . import policy, roles
 from .engine import Engine, Hand
-from . import scoring
+from . import scoring, temporal
+import datetime as dt
 from .store import Store
 
-TAG = {"b_lane": re.compile(r"<b_lane name=\"([^\"]*)\">(.*?)</b_lane>", re.S),
+TAG = {"remember": re.compile(r"<remember kind=\"(episodic|semantic|procedural)\"(?: subject=\"([^\"]*)\")?>(.*?)</remember>", re.S),
+       "correct": re.compile(r"<correct id=\"(m_[0-9a-f]+)\">(.*?)</correct>", re.S),
+       "commit": re.compile(r"<commit(?: due=\"([^\"]*)\")?>(.*?)</commit>", re.S),
+       "done": re.compile(r"<done id=\"(m_[0-9a-f]+)\">(.*?)</done>", re.S),
+       "b_lane": re.compile(r"<b_lane name=\"([^\"]*)\">(.*?)</b_lane>", re.S),
        "assign": re.compile(r"<assign name=\"([^\"]*)\">(.*?)</assign>", re.S),
        "spawn": re.compile(r"<spawn>(.*?)</spawn>", re.S),
        "tool": re.compile(r"<tool_call>(.*?)</tool_call>", re.S)}
@@ -37,37 +43,55 @@ DEFAULT_PARTS = ("carry out the assignment",)
 
 
 class SpeechFilter:
-    """What L says to the person: its control blocks (<b_lane ...>...</b_lane>) never leave."""
-    OPEN = "<b_lane"
+    """What L says to the person: its control blocks never leave (<b_lane ...>...</b_lane>, <needs_result/>)."""
+    BLOCKS = (("<b_lane", "</b_lane>"), ("<needs_result", "/>"))
 
     def __init__(self) -> None:
-        self.buf, self.inside = "", False
+        self.buf, self.closer = "", None
 
     def feed(self, piece: str) -> str:
         self.buf += piece
         out = ""
         while self.buf:
-            if self.inside:
-                end = self.buf.find("</b_lane>")
+            if self.closer:
+                end = self.buf.find(self.closer)
                 if end < 0:
                     return out
-                self.buf, self.inside = self.buf[end + len("</b_lane>"):], False
+                self.buf, self.closer = self.buf[end + len(self.closer):], None
                 continue
             at = self.buf.find("<")
             if at < 0:
                 out, self.buf = out + self.buf, ""
-            elif self.buf[at:].startswith(self.OPEN):
-                out, self.buf, self.inside = out + self.buf[:at], self.buf[at:], True
-            elif self.OPEN.startswith(self.buf[at:]):  # could still turn into a block
-                out, self.buf = out + self.buf[:at], self.buf[at:]
+                continue
+            tail = self.buf[at:]
+            hit = next((c for o, c in self.BLOCKS if tail.startswith(o)), None)
+            if hit:
+                out, self.buf, self.closer = out + self.buf[:at], self.buf[at:], hit
+            elif any(o.startswith(tail) for o, _ in self.BLOCKS):  # could still turn into a block
+                out, self.buf = out + self.buf[:at], tail
                 return out
             else:
                 out, self.buf = out + self.buf[:at + 1], self.buf[at + 1:]
         return out
 
     def flush(self) -> str:
-        out, self.buf = ("" if self.inside else self.buf), ""
+        out, self.buf, self.closer = ("" if self.closer else self.buf), "", None
         return out
+
+
+@dataclass
+class Flow:
+    """One request's cognitive work. Its lifecycle is its own: L finishing speech does not end it, a later request
+    can reach it, and everything it does is recorded durably as it happens."""
+    id: str
+    out: asyncio.Queue = field(default_factory=asyncio.Queue)
+    inbox: list = field(default_factory=list)      # what the person said after this flow began; B takes it up
+    attached: bool = True                          # a response is still reading this flow's events
+    finished: bool = False
+    calls: list = field(default_factory=list)
+    needs_result: bool = False                     # L said it cannot answer correctly without an execution result
+    live: dict = field(default_factory=dict)
+    task: object = None
 
 
 @dataclass
@@ -88,14 +112,19 @@ class Live:
     next_id: int | None = None
     steps: list = field(default_factory=list)   # the rounds in which this hand wrote a token
     role_text: str = ""
+    ready: object = None   # while a hand reads its prompt in the background it is not stepped; the others carry on
 
 
 class Mind:
-    def __init__(self, engine: Engine, tokenizer, *, persona: str = "persona", store=None) -> None:
+    def __init__(self, engine: Engine, tokenizer, *, persona: str = "persona", store=None, session: str = "",
+                 tz: dt.timezone = dt.timezone.utc) -> None:
         self.engine, self.tok, self.persona, self.store = engine, tokenizer, persona, store
+        self.session, self.tz, self.last_context = session, tz, ""
         self.eos = {tokenizer.eos_token_id, *(i for i in tokenizer.all_special_ids if i is not None)}
         self.im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self._turns = 0
+        self.flows: dict[str, Flow] = {}
+        self.on_finish = None  # called (task id) when a flow has fully finished: the learner is woken here
 
     # ---- prompts -----------------------------------------------------------------------------------
     def conversation(self, messages: list[dict]) -> str:
@@ -169,11 +198,12 @@ class Mind:
                              completion=lv.text[:1200])
 
     # ---- the turn ----------------------------------------------------------------------------------
-    async def turn(self, messages: list[dict], *, tools: list[dict] | None = None, l_budget: int = 200,
-                   side_budget: int = 120, with_c: bool = True, max_hands: int = 8,
+    async def _run(self, fl: Flow, messages: list[dict], *, tools: list[dict] | None = None, l_budget: int = 200,
+                   side_budget: int = 120, with_c: bool = True, with_b: bool = True, max_hands: int = 8,
                    task: str | None = None, seed: dict[str, str] | None = None,
-                   workers: int = DEFAULT_WORKERS) -> AsyncIterator[Event]:
+                   workers: int = DEFAULT_WORKERS) -> None:
         st, me = self.store, self.persona
+        asked = list(messages)  # as the client sent it, before the mind's own notes are added
         late: list[dict] = []
         if st:  # durable state: the person's words go on the Conversation Board; C's late objections arrive first
             last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
@@ -184,6 +214,12 @@ class Mind:
                 messages = list(messages) + [{"role": "system", "content": "Late correction from C about an earlier "
                     "answer; say so plainly if it was wrong: " + " | ".join(v["observation"] for v in late)}]
                 st.mark_delivered(me, [v["id"] for v in late])
+        if st:  # one memory and one sense of time for the whole mind: every lobe reads the same account
+            last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+            st.note_interaction(me, session=self.session, task=task or "")
+            self.last_context = temporal.brief(st, me, str((last_user or {}).get("content") or ""), tz=self.tz)
+            messages = list(messages) + [{"role": "system", "content": "What this mind knows now, from its own memory "
+                         "and clock: " + self.last_context}]  # after the conversation: its start stays the same turn to turn
         resumed = None
         if st:  # a returned result settles the effect it belongs to (the id is derived from the effect)
             for m in messages:
@@ -191,7 +227,7 @@ class Mind:
                     st.settle_prefix(me, str(m["tool_call_id"])[5:],
                                      "failed" if str(m.get("content", "")).lower().startswith("error") else "committed",
                                      str(m.get("content", ""))[:300])
-        if st and tools and messages and messages[-1].get("role") == "tool":
+        if st and tools and asked and asked[-1].get("role") == "tool":
             # ch. 13: a client ran the tool and sent the result back; execution continues from the durable
             # Blueprint and Sketchpad, not from anything a worker kept in memory.
             plan = [e["content"] for e in st.snapshot(me, "blueprint")][-3:]
@@ -202,14 +238,24 @@ class Mind:
         self._turns += 1
         prefix = f"{self.persona}.T{self._turns}."
         live: dict[str, Live] = {}
-        out: asyncio.Queue = asyncio.Queue()
+        out = fl.out
+        fl.live = live
+
+        def emit(ev: Event) -> None:
+            """Every lane event is recorded durably as it happens; a response still reading the flow also gets it."""
+            if st and task and ev.kind in ("lane", "objection", "tool_call", "note"):
+                st.task_event(me, task, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
+            if fl.attached:
+                out.put_nowait(ev)
         counter = {"lane": 0, "round": 0, "limited": 0}
         objections: list[str] = []
 
+        conv_ids = self.tok(conv, add_special_tokens=False)["input_ids"]  # what every hand of this mind reads alike
+
         def start(name: str, lobe: str, role_text: str, budget: int, lane: str | None = None, tag: str = "",
-                  parent: str = "") -> None:
+                  parent: str = "", sync: bool = False) -> None:
             if name in live or len(live) >= max_hands:
-                out.put_nowait(Event("note", f"no room for {name}", name))
+                emit(Event("note", f"no room for {name}", name))
                 if st:  # ch. 07: a limit is recorded; the mind never claims every lane ran
                     counter["limited"] += 1
                 st.append(me, "sketchpad", f"capacity limit: {name} did not start (max {max_hands} hands)",
@@ -217,27 +263,52 @@ class Mind:
                 return
             hand = self.engine.add_hand(prefix + name, policy.Ident(self.persona, lobe, lane))
             lv = Live(hand, budget, role_text=role_text)
-            lv.next_id = int(self.engine.prefill(hand, self.prompt_ids(conv, role_text)).argmax())
-            opening = roles.label(lobe, tag) + (seed or {}).get(lobe, "")
-            lv.queue = self.tok(opening, add_special_tokens=False)["input_ids"]
+            ids = self.prompt_ids(conv, role_text)
+            plen = len(conv_ids) if ids[:len(conv_ids)] == conv_ids else 0
+
+            op = self.tok(roles.label(lobe, tag) + (seed or {}).get(lobe, ""), add_special_tokens=False)["input_ids"]
+
+            async def read_prompt(lv=lv, hand=hand, ids=ids, plen=plen, op=op, big=sync) -> None:
+                gen = self.engine.prefill_iter(hand, ids, prefix_len=plen, chunk=96 if big else 24)
+
+                def advance():  # one chunk per call: a hand's prompt never holds up a step for more than one chunk
+                    try:
+                        next(gen)
+                    except StopIteration as done:
+                        return done.value
+                    return None
+                logits = None
+                while logits is None:
+                    logits = await self.engine.run(advance)
+                lv.next_id = int(logits.argmax())
+                # the words every hand opens with are forced, so they are read as one chunk, not one step each;
+                # only the last is left to the loop, which then asks the model for the first free word
+                if len(op) > 1 and not hand.stop:
+                    await self.engine.run(self.engine.forward, hand, op[:-1])
+                    lv.text += self.tok.decode(op[:-1])
+                lv.queue = op[-1:] if len(op) > 1 else list(op)
+            lv.ready = asyncio.ensure_future(read_prompt())  # background: the hands already writing carry on
             live[name] = lv
             if st:
                 st.register_lane(me, prefix + name, role=lobe, parent=parent, responsibility=tag or role_text[:80],
                                  objective=role_text[:200], reason="opened by " + (parent or "the request"))
 
-        start("L", policy.L, roles.L_ROLE, l_budget)
+        start("L", policy.L, roles.L_ROLE, l_budget, sync=True)
+        await live["L"].ready  # L's own prompt is the one thing the first word waits for
+        live["L"].ready = None
         if resumed:
             counter["lane"] += 1
             lane = f"R{counter['lane']}"
-            out.put_nowait(Event("lane", {"opened": lane, "resumed": True}, "L"))
+            emit(Event("lane", {"opened": lane, "resumed": True}, "L"))
             start(lane, policy.R, roles.R_ROLE.format(task=resumed), side_budget, lane=lane, tag="resumed",
                   parent=prefix + "L")
         # B and C start with L, but L is never held up by their reading of the conversation: they join
         # as soon as L has its first word (on one small device their prompts are read in turn).
-        pending = [("B", policy.B, roles.B_ROLE, side_budget)]
+        pending = [("B", policy.B, roles.B_ROLE, side_budget)] if with_b else []
         if with_c:
             pending.append(("C", policy.C, roles.C_ROLE, max(side_budget, l_budget)))
         calls: list[dict] = []
+        fl.calls = calls
         speech = SpeechFilter()
         speech_all = {"t": ""}
         label_len = len(self.tok(roles.label("L"), add_special_tokens=False)["input_ids"])
@@ -257,20 +328,39 @@ class Mind:
                     if not acted(lv, "b_lane", m.group(0)):
                         counter["lane"] += 1
                         lane = f"B{counter['lane']}"
-                        out.put_nowait(Event("lane", {"opened": lane, "scope": m.group(2).strip()}, name))
+                        emit(Event("lane", {"opened": lane, "scope": m.group(2).strip()}, name))
                         start(lane, policy.B, roles.LANE_ROLE.format(scope=m.group(2).strip()), side_budget, tag=m.group(1), parent=prefix + name)
+            if role == policy.B and st:  # B keeps the mind's memory: what it writes in these tags is stored, with time
+                for m in TAG["remember"].finditer(lv.text):
+                    if not acted(lv, "remember", m.group(0)):
+                        st.remember(me, m.group(1), m.group(3).strip(), subject=m.group(2) or "", task=task or "",
+                                    provenance="B in " + (task or "a turn"))
+                for m in TAG["correct"].finditer(lv.text):
+                    if not acted(lv, "correct", m.group(0)):
+                        try:
+                            st.correct(me, m.group(1), m.group(2).strip(), provenance="B in " + (task or "a turn"))
+                        except Exception as e:  # a wrong id corrects nothing and is said so on the sketchpad
+                            st.append(me, "sketchpad", f"correction refused: {e}", author="runtime", ref=task or "")
+                for m in TAG["commit"].finditer(lv.text):
+                    if not acted(lv, "commit", m.group(0)):
+                        st.remember(me, "commitment", m.group(2).strip(), task=task or "",
+                                    due=temporal.parse_due(m.group(1) or "", st.clock(), self.tz),
+                                    provenance="B in " + (task or "a turn"))
+                for m in TAG["done"].finditer(lv.text):
+                    if not acted(lv, "done", m.group(0)):
+                        st.fulfil(me, m.group(1), m.group(2).strip())
             if role == policy.B:
                 for m in TAG["assign"].finditer(lv.text):
                     if tools and not acted(lv, "assign", m.group(0)):
                         counter["lane"] += 1
                         lane = f"R{counter['lane']}"
-                        out.put_nowait(Event("lane", {"opened": lane, "task": m.group(2).strip()}, name))
+                        emit(Event("lane", {"opened": lane, "task": m.group(2).strip()}, name))
                         start(lane, policy.R, roles.R_ROLE.format(task=m.group(2).strip()), side_budget,
                               lane=lane, tag=m.group(1), parent=prefix + name)
                         for part in DEFAULT_PARTS[:workers]:
                             counter["lane"] += 1
                             worker = f"r{counter['lane']}"
-                            out.put_nowait(Event("lane", {"opened": worker, "part": part, "default": True}, lane))
+                            emit(Event("lane", {"opened": worker, "part": part, "default": True}, lane))
                             start(worker, policy.r, roles.r_ROLE.format(part=part), max(side_budget // 2, 16),
                                   lane=lane, tag=part[:20], parent=prefix + lane)
             if role == policy.R:
@@ -278,7 +368,7 @@ class Mind:
                     if not acted(lv, "spawn", m.group(0)):
                         counter["lane"] += 1
                         worker = f"r{counter['lane']}"
-                        out.put_nowait(Event("lane", {"opened": worker, "part": m.group(1).strip()}, name))
+                        emit(Event("lane", {"opened": worker, "part": m.group(1).strip()}, name))
                         start(worker, policy.r, roles.r_ROLE.format(part=m.group(1).strip()), max(side_budget // 2, 16),
                               lane=lv.hand.ident.lane, tag=m.group(1).strip()[:20], parent=prefix + name)
             if role in (policy.R, policy.r) and tools:
@@ -289,35 +379,56 @@ class Mind:
                             if any(t.get("function", {}).get("name") == call.get("name") for t in tools):
                                 eff = Store.effect_id(call.get("name", ""), call.get("arguments", {}))
                                 if st and st.reserve(me, eff, task=task or "", resource=call.get("name", "")) is None:
-                                    out.put_nowait(Event("note", "duplicate effect refused: " + call.get("name", ""), name))
+                                    emit(Event("note", "duplicate effect refused: " + call.get("name", ""), name))
                                     continue
                                 call["effect"] = eff
                                 calls.append(call)
                                 if st:
                                     st.append(me, "sketchpad", json.dumps(call), author=lv.hand.ident.lobe, ref=task or "")
-                                out.put_nowait(Event("tool_call", call, name))
+                                emit(Event("tool_call", call, name))
                         except Exception:  # noqa: BLE001 -- a malformed call is not sent
-                            out.put_nowait(Event("note", "malformed tool call", name))
+                            emit(Event("note", "malformed tool call", name))
             if role == policy.C:
                 for m in OBJECT.finditer(lv.text):
                     if not acted(lv, "object", m.group(1)):
-                        out.put_nowait(Event("objection", m.group(1).strip(), name))
+                        emit(Event("objection", m.group(1).strip(), name))
                         objections.append(m.group(1).strip())
                         if st:
                             st.verdict(me, m.group(1).strip(), task=task or "", role="L", severity="medium",
                                        evidence=lv.text[-300:])
 
+        speech_ended = False
+        self.engine.active_turns += 1
         try:
             while True:
                 if pending and len(live["L"].hand.written) > label_len:
                     start(*pending.pop(0))
                 if st and task and (st.task(me, task) or {}).get("cancelled"):
-                    out.put_nowait(Event("note", "cancelled", "L"))
+                    emit(Event("note", "cancelled", "L"))
                     break
+                while fl.inbox:  # the person spoke again while this work is under way: B (task owner) takes it up
+                    said = fl.inbox.pop(0)
+                    owner = next((lv for lv in live.values() if lv.hand.ident.lobe == policy.B and not lv.done), None)
+                    if owner is not None:
+                        owner.queue += self.tok("\n[The person has just said, while this work is under way: "
+                                                + said[:400] + "]\n", add_special_tokens=False)["input_ids"]
+                        emit(Event("note", "the person spoke again; B has it", "B"))
+                    else:
+                        emit(Event("note", "the person spoke again; B had already finished", "B"))
                 active = [n for n, lv in live.items() if not lv.done]
-                if live["L"].done and (not tools or not [n for n in active if live[n].hand.ident.lobe in (policy.B, policy.R, policy.r)] ) and not pending:
-                    break
-                if not active:
+                if live["L"].done and not speech_ended:
+                    # the answer is complete: say so at once. B (memory, strategy), C (verification) and execution
+                    # carry on until they finish; nothing the person receives waits for them
+                    rest = speech.flush()
+                    speech_all["t"] += rest
+                    if rest:
+                        emit(Event("token", rest, "L"))
+                    fl.needs_result = "<needs_result" in live["L"].text
+                    if st:
+                        st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
+                    emit(Event("speech_end", speech_all["t"], "L"))
+                    speech_ended = True
+                if not active and (not pending or live["L"].done):
                     break
                 stepping = []
                 counter["round"] += 1
@@ -325,6 +436,11 @@ class Mind:
                     lv = live[name]
                     if lv.done:
                         continue
+                    if lv.ready is not None:
+                        if not lv.ready.done():
+                            continue
+                        lv.ready.result()  # a failed prompt read is an error, not silence
+                        lv.ready = None
                     if lv.queue:
                         tok_id = lv.queue.pop(0)
                     else:
@@ -338,34 +454,101 @@ class Mind:
                 if stepping:
                     # every hand writes its token in ONE batched pass: the step costs about the same for one
                     # hand or for six, so L is not slowed by the hands beside it
-                    logits = await asyncio.to_thread(self.engine.forward_batch, [lv.hand for _, lv, _ in stepping],
-                                                     [t for _, _, t in stepping])
-                    for (name, lv, tok_id), lg in zip(stepping, logits):
-                        lv.next_id = int(lg.argmax())
+                    nxt = await self.engine.step([lv.hand for _, lv, _ in stepping], [t for _, _, t in stepping])
+                    for (name, lv, tok_id), nid in zip(stepping, nxt):
+                        lv.next_id = nid
                         if name == "L" and len(lv.hand.written) > label_len:
                             said = speech.feed(self.tok.decode([tok_id]))
                             if said:
                                 speech_all["t"] += said
-                                out.put_nowait(Event("token", said, "L"))
+                                emit(Event("token", said, "L"))
                         after(name, lv)
-                while not out.empty():
-                    yield out.get_nowait()
-            rest = speech.flush()
-            speech_all["t"] += rest
-            if rest:
-                out.put_nowait(Event("token", rest, "L"))
-            while not out.empty():
-                yield out.get_nowait()
+                else:  # nothing ready this round (hands still reading their prompts): wait for one, don't spin
+                    waiting = [lv.ready for lv in live.values() if lv.ready is not None and not lv.ready.done()]
+                    if waiting:
+                        await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.sleep(0)  # a response reading this flow, and other flows, get their turn
+            if not speech_ended:
+                rest = speech.flush()
+                speech_all["t"] += rest
+                if rest:
+                    emit(Event("token", rest, "L"))
+                if st:
+                    st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
+                emit(Event("speech_end", speech_all["t"], "L"))
             if st:
                 self._record_splits(st, task or "", live, objections, max_hands, counter["limited"], conv)
                 self._record_lessons(st, task or "", live, objections, conv)
-                st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
                 for n, lv in live.items():
                     if lv.hand.ident.lobe == policy.B and lv.text.strip():
                         st.append(me, "blueprint", lv.text.strip(), author="B", ref=task or "")
                     st.finish_lane(me, prefix + n, "done" if lv.done else "failed",
                                    "" if lv.done else "stopped before finishing")
-            yield Event("done", {"calls": calls, "hands": {n: lv.text for n, lv in live.items()}})
+            if st and task:
+                st.finish_task(me, task, "done")
         finally:
+            fl.finished = True
+            self.flows.pop(fl.id, None)
+            self.engine.active_turns -= 1
             for lv in live.values():
+                lv.hand.stop = True
+            for lv in live.values():
+                if lv.ready is not None:
+                    await asyncio.wait([lv.ready])
                 self.engine.remove_hand(lv.hand.name)
+            if self.on_finish and task:
+                self.on_finish(task)
+
+    # ---- the response: a reader of a flow, never its owner ----------------------------------------
+    async def turn(self, messages: list[dict], *, tools: list[dict] | None = None, task: str | None = None,
+                   **kw) -> AsyncIterator[Event]:
+        """Start (or join) the cognitive work for this request and stream what L says. The response ends when L
+        has finished speaking, whether or not tools are involved: B, C, R and r keep working, recorded durably,
+        and their later calls reach the person at the next request. L holds only when it said it cannot answer
+        without an execution result (<needs_result/>), and then only until that call is issued."""
+        st, me = self.store, self.persona
+        last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+        if last:  # work already under way learns that the person spoke again
+            for other in list(self.flows.values()):
+                other.inbox.append(str(last.get("content") or ""))
+        fl = Flow(id=uuid.uuid4().hex[:10])
+        self.flows[fl.id] = fl
+        fl.task = asyncio.ensure_future(self._run(fl, messages, tools=tools, task=task, **kw))
+        try:
+            held = False
+            while True:
+                getter = asyncio.ensure_future(fl.out.get())
+                await asyncio.wait({getter, fl.task}, return_when=asyncio.FIRST_COMPLETED)
+                if not getter.done():
+                    getter.cancel()
+                    if fl.task.exception():
+                        raise fl.task.exception()
+                    break
+                ev = getter.result()
+                if ev.kind == "speech_end":
+                    yield ev
+                    held = bool(fl.needs_result and tools)
+                    if not held:
+                        break
+                elif ev.kind == "tool_call" and held:
+                    break
+                else:
+                    yield ev
+        finally:
+            fl.attached = False
+        calls = (self.deliver_calls() if st else list(fl.calls)) if tools else []
+        yield Event("done", {"calls": calls, "hands": {n: lv.text for n, lv in fl.live.items()}})
+
+    async def settle(self) -> None:
+        """Wait until every flow of this mind has fully finished (for callers that need the whole outcome)."""
+        while self.flows:
+            done, _ = await asyncio.wait([f.task for f in list(self.flows.values())])
+            for t in done:
+                t.result()  # a flow that failed is an error, not silence
+
+    def deliver_calls(self) -> list[dict]:
+        """Calls any lane has issued that the person's client has not yet been given, from this request's work and
+        from earlier work that went on after its answer (durable: they survive a restart)."""
+        calls = self.store.pending_calls(self.persona)
+        self.store.mark_calls_delivered(self.persona, calls)
+        return [c["call"] for c in calls]

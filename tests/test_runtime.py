@@ -78,8 +78,14 @@ async def test_lane_chain_L_to_B_to_R_to_its_first_worker_and_effect_dedup(real,
             "B": 'Plan. <assign name="edit">write the file notes.txt</assign>',
             "R": '<tool_call>{"name": "write_file", "arguments": {"path": "notes.txt"}}</tool_call>',
             "r": '<tool_call>{"name": "write_file", "arguments": {"path": "notes.txt"}}</tool_call>'}
-    ev = [e async for e in mind.turn([{"role": "user", "content": "Write notes.txt for me."}], tools=tools, l_budget=60,
-                                     side_budget=40, with_c=True, max_hands=9, seed=seed, task="t1")]
+    tid = st.new_task("alice", "write notes.txt")
+    first = [e async for e in mind.turn([{"role": "user", "content": "Write notes.txt for me."}], tools=tools, l_budget=60,
+                                        side_budget=40, with_c=True, max_hands=9, seed=seed, task=tid)]
+    assert first[-2].kind == "speech_end" and first[-1].kind == "done"      # the response ended with L's speech
+    await mind.settle()                                                       # the lanes' own lifecycle runs on
+    from types import SimpleNamespace as NS
+    ev = [NS(kind=e["kind"], data=e["data"], hand=e["hand"]) for e in st.task("alice", tid)["events"]
+          if e["kind"] != "tool_call_delivered"]
     opened = [e.data["opened"] for e in ev if e.kind == "lane"]
     calls = [e for e in ev if e.kind == "tool_call"]
     dups = [e for e in ev if e.kind == "note" and "duplicate" in str(e.data)]

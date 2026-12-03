@@ -98,8 +98,10 @@ def test_every_lobe_learns_its_own_adapter_each_turn_behind_the_gate(real, tmp_p
     seed = {"L": '<b_lane name="f">x</b_lane>', "B": '<assign name="e">write notes.txt</assign>'}
 
     async def run():
-        return [e async for e in mind.turn([{"role": "user", "content": "Write notes.txt."}], tools=tools, l_budget=30,
-                                           side_budget=24, max_hands=7, seed=seed, task="t1")]
+        ev = [e async for e in mind.turn([{"role": "user", "content": "Write notes.txt."}], tools=tools, l_budget=30,
+                                         side_budget=24, max_hands=7, seed=seed, task="t1")]
+        await mind.settle()  # the lanes finish on their own lifecycle; their lessons are recorded when they do
+        return ev
     asyncio.run(run())
     lessons = lambda: [e for r in ("L", "B", "R", "r") for e in st.examples("alice", r, only_unused=True)]
     print("\nstored:", [(e["role"], e["reward"], e["source"]) for e in lessons()])

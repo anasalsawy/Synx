@@ -101,3 +101,21 @@ process-wide today); V/images, Embedder; GPU latency measurement.
 - Not built from the spec: communication loss/gradient ownership tests (sections 4, 5, 10), C trained against external
   ground truth (6), unseen-task proofs for concurrency/communication learning and the controlled-control tests (14),
   total-loss with separate coefficients (9), durable off-worker checkpoint storage (13), V and C lobes' own learning.
+
+## M8: one continuous mind: independent lifecycles, durable memory and time, latency
+- Lifecycle (`runtime.Mind`): a request starts a `Flow` (L, B, C, R, r lanes) that runs on its own; `turn()` only reads
+  it. The response ends when L finishes speaking, with or without tools. Lane events are recorded durably as they
+  happen (`task_event`); calls issued after the answer are kept (`Store.pending_calls`) and handed to the next request,
+  also after a restart. L holds only if it writes `<needs_result/>` (it needs an execution result to answer) and only
+  until a call is issued. A new request tells every running flow (B, the task owner, receives the words as forced
+  tokens; all lanes see them through global attention) and gets its own L at once.
+- One stepper for all flows (`Engine.step`): every hand of every flow is stepped in a single batched pass, so
+  conversation never queues behind execution. Learning wakes when a flow ends (`Mind.on_finish`).
+- Memory and time: SQLite memories with kinds, supersession history, commitments, FTS5 recall, `temporal.brief`.
+- Latency (CPU, 2 threads, Qwen3-0.6B): 3-hand step 329 -> ~195 ms; inter-token with B+C 487 -> 196 ms.
+- Run: every test file passed separately (api 4, parity 3, learning 3, lifecycle 2, memory_time 8, runtime 4,
+  scoring 3, sharing 5, store 6). Measured with a long task running: second answer ttft 3.1 s vs 2.7 s idle; its total
+  13.6 s vs 8.1 s idle (twice the hands on 2 CPU threads; GPU batching is untested here).
+- Fixed on the way: tool-result resumption was never triggered (brief was appended before the check).
+- Not done: same changes in `synax`; GPU measurement/CUDA graphs; restart does not auto-resume interrupted lanes
+  (they are reported as interrupted in the brief and a tool result resumes R from the blueprint).

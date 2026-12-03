@@ -22,6 +22,13 @@ def keys_from_env() -> dict[str, str]:
     return {k: p for k, p in (x.split(":", 1) for x in pairs)}
 
 
+def _goal(messages: list[dict]) -> str:
+    """What the person asked, kept with the task so another session can pick it up."""
+    last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    c = (last or {}).get("content") or ""
+    return (c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict)))[:500]
+
+
 def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Store | None = None,
                learner=None) -> FastAPI:
     app = FastAPI(title="Synx")
@@ -29,11 +36,24 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
     keys = keys if keys is not None else keys_from_env()
     minds: dict[str, Mind] = {}
 
+    learning_now: set[str] = set()
+
     async def learn(persona: str) -> None:
-        """After the response is done: the turn's scored decision updates the adapter, behind the gate. Off the
-        serving path (a thread), so the person never waits for it."""
-        if learner is not None:
-            await asyncio.to_thread(learner.after_turn, persona, store)
+        """After the response is done: the turn's scored decisions update the adapters, behind the gate. Off the
+        serving path: it starts only when no turn is being served, runs in a thread, stops between roles if a turn
+        arrives, and one run per persona at a time takes every lesson waiting."""
+        if learner is None or persona in learning_now:
+            return
+        learning_now.add(persona)
+        try:
+            while True:
+                while engine.active_turns:
+                    await asyncio.sleep(0.05)
+                done = await asyncio.to_thread(learner.after_turn, persona, store, lambda: not engine.active_turns)
+                if done is None or not engine.active_turns:
+                    break
+        finally:
+            learning_now.discard(persona)
 
     def persona_of(authorization: str | None) -> str:
         token = (authorization or "").removeprefix("Bearer ").strip()
@@ -45,7 +65,8 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
         if persona not in minds:
             if learner is not None:
                 learner.restore(persona)  # what this persona's roles had learned survives a restart
-            minds[persona] = Mind(engine, tokenizer, persona=persona, store=store)
+            m = minds[persona] = Mind(engine, tokenizer, persona=persona, store=store)
+            m.on_finish = lambda _tid, p=persona: asyncio.ensure_future(learn(p))  # the learner wakes when a flow ends
         return minds[persona]
 
     @app.get("/health")
@@ -107,15 +128,13 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
             raise HTTPException(status_code=400, detail="input required")
         tools = [{"type": "function", "function": {"name": t.get("name"), "parameters": t.get("parameters", {})}}
                  for t in body.get("tools") or [] if t.get("type") == "function"] or None
-        tid, rid = store.new_task(persona), "resp_" + uuid.uuid4().hex[:12]
+        tid, rid = store.new_task(persona, _goal(messages)), "resp_" + uuid.uuid4().hex[:12]
         mind = mind_for(persona)
 
         async def run():
-            async for ev in mind.turn(messages, tools=tools, l_budget=int(body.get("max_output_tokens") or 200), task=tid):
-                if ev.kind in ("lane", "objection", "tool_call", "note"):
-                    store.task_event(persona, tid, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
+            agen = mind.turn(messages, tools=tools, l_budget=int(body.get("max_output_tokens") or 200), task=tid)
+            async for ev in agen:
                 yield ev
-            store.finish_task(persona, tid, "done")
 
         def output(text, calls):
             out = [{"type": "message", "id": "msg_" + rid[5:], "role": "assistant", "status": "completed",
@@ -162,7 +181,7 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
         if int(body.get("n") or 1) != 1:
             raise HTTPException(status_code=400, detail="n other than 1 is not supported")  # stated, not faked
         budget = int(body.get("max_tokens") or 200)
-        tid = store.new_task(persona)
+        tid = store.new_task(persona, _goal(messages))
         mind, cid, created = mind_for(persona), "chatcmpl-" + uuid.uuid4().hex[:12], int(time.time())
 
         def chunk(delta, finish=None):
@@ -183,10 +202,6 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
                         yield "data: " + json.dumps(chunk({"content": ev.data})) + "\n\n"
                     elif ev.kind == "done":
                         calls = ev.data["calls"]
-                    elif ev.kind in ("lane", "objection", "tool_call", "note"):
-                        store.task_event(persona, tid, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
-                store.finish_task(persona, tid, "done")
-                asyncio.ensure_future(learn(persona))
                 if calls:
                     yield "data: " + json.dumps(chunk({"tool_calls": tool_calls(calls)})) + "\n\n"
                 yield "data: " + json.dumps(chunk({}, "tool_calls" if calls else "stop")) + "\n\n"
@@ -199,10 +214,6 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
                 text += ev.data
             elif ev.kind == "done":
                 calls = ev.data["calls"]
-            elif ev.kind in ("lane", "objection", "tool_call", "note"):
-                store.task_event(persona, tid, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
-        store.finish_task(persona, tid, "done")
-        asyncio.ensure_future(learn(persona))
         message = {"role": "assistant", "content": text or None}
         if calls:
             message["tool_calls"] = tool_calls(calls)
