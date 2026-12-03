@@ -55,3 +55,24 @@ def score(d: SpawnDecision, *, correct: bool | None, global_score: float = 0.0, 
         local = sum(parts.values())
     reward = c["alpha"] * local + c["beta"] * global_score
     return {"local": local, "global": global_score, "reward": reward, "parts": parts, "decision": asdict(d)}
+
+
+def role_score(role: str, *, useful: bool, objections: int, correct: bool | None, global_score: float = 0.0,
+               coef: dict | None = None) -> dict:
+    """Local score for L, B or a small r (the big R has its own, ``score``), mixed with the task's global score:
+    R_i = alpha * local_i + beta * global. A role is credited for doing useful work, charged for the objections
+    C directed at it, and a wrong final result is a gate for everyone."""
+    c = {**ILLUSTRATIVE, **(coef or {})}
+    parts = {}
+    if correct is False:
+        parts["correctness_gate"] = c["wrong"]
+    else:
+        if useful:
+            parts["useful"] = c["overlap"]
+        if correct:
+            parts["correct"] = c["correct"] / 2
+        if objections:
+            parts["objected_to"] = c["serial"] * objections
+    local = sum(parts.values())
+    return {"role": role, "local": local, "global": global_score,
+            "reward": c["alpha"] * local + c["beta"] * global_score, "parts": parts}

@@ -87,3 +87,17 @@ a too-large step was refused until the step size was lowered (lr 5e-5); rollback
 Not done: the learner is not yet switched on by server.py (needs the shadow/training worker on the GPU host and your
 budget approval); per-persona adapters applied to one shared model serving several personas at once (the adapter is
 process-wide today); V/images, Embedder; GPU latency measurement.
+
+## M7: learning for every lobe (Learning and Weight Updates spec, saved in docs/manual)
+- Every lobe is scored for its own contribution (`scoring.role_score`; objections of C charged only to the lobes they
+  name) and leaves a lesson each turn (L, B, small r; R keeps its splitting-decision record). When the outcome arrives,
+  `Store.rescore_task` adds the global score to every lesson of that task.
+- `Learner` trains one LoRA lineage per (persona, role): policy loss = -advantage x log p(decision), advantage = reward
+  minus the role's recent average; gate per role; promotion installs that persona's role only (`Engine.set_adapter`).
+- Checkpoints keep adapter weights, optimizer state, step and a sha256 checked on load; `Learner.restore` reinstalls
+  them after a restart and training resumes from the saved step/optimizer.
+- Run (real Qwen3-0.6B, CPU): full suite 28 passed. In the real-turn test L and r were rejected by the gate (held-out
+  gap), B and R promoted; a poisoned R lesson was refused; base weights bit-identical; reload identical.
+- Not built from the spec: communication loss/gradient ownership tests (sections 4, 5, 10), C trained against external
+  ground truth (6), unseen-task proofs for concurrency/communication learning and the controlled-control tests (14),
+  total-loss with separate coefficients (9), durable off-worker checkpoint storage (13), V and C lobes' own learning.

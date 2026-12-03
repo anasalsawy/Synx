@@ -61,6 +61,7 @@ class Engine:
         self.d = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
         self.attention, self.activation = attention, activation  # channel switches (tests use them)
         self.hands: dict[str, Hand] = {}
+        self.adapters: dict = {}
         self.lock = threading.RLock()
 
     # ---- hands --------------------------------------------------------------------------------
@@ -87,6 +88,32 @@ class Engine:
         return x * cos.to(x.dtype) + _rotate_half(x) * sin.to(x.dtype)
 
     @torch.no_grad()
+    # ---- role adapters (ch. 12): one LoRA per (persona, lobe), selected per hand ----------------------------
+    def set_adapter(self, persona: str, lobe: str, st: dict | None, meta: dict | None = None) -> None:
+        """Install or clear the adapter for one persona's role in one locked swap: a step sees the old version
+        or the new one, never a mixture. Other personas' and other roles' hands never see it."""
+        with self.lock:
+            if st is None:
+                self.adapters.pop((persona, lobe), None)
+            else:
+                self.adapters[(persona, lobe)] = (st, meta["alpha"] / meta["rank"])
+
+    def _lora(self, hand, li: int, which: str, x):
+        ad = self.adapters.get((hand.ident.persona, hand.ident.lobe))
+        if not ad:
+            return 0
+        st, scale = ad
+        a, b = st[str(li * 2 + (0 if which == "q" else 1))]
+        return scale * ((x @ a.T.to(x.dtype)) @ b.T.to(x.dtype))
+
+    def _lora_rows(self, hands, li: int, which: str, h):
+        rows = [self._lora(hd, li, which, h[i]) for i, hd in enumerate(hands)]
+        have = [r for r in rows if not isinstance(r, int)]
+        if not have:
+            return 0
+        z = torch.zeros_like(have[0])
+        return torch.stack([z if isinstance(r, int) else r for r in rows])
+
     def forward(self, hand: Hand, ids: list, *, prompt_len: int | None = None) -> torch.Tensor:
         """Run ``ids`` as the next tokens of ``hand``; returns the logits after the last one.
 
@@ -118,9 +145,9 @@ class Engine:
                 attn = layer.self_attn
                 incoming = x[0]  # this layer's input states for the new tokens
                 h = layer.input_layernorm(x)
-                q = attn.q_norm(attn.q_proj(h).view(1, T, self.n_heads, self.d)).transpose(1, 2)[0]
+                q = attn.q_norm((attn.q_proj(h) + self._lora(hand, li, "q", h)).view(1, T, self.n_heads, self.d)).transpose(1, 2)[0]
                 k = attn.k_norm(attn.k_proj(h).view(1, T, self.n_kv, self.d)).transpose(1, 2)[0]
-                v = attn.v_proj(h).view(1, T, self.n_kv, self.d).transpose(1, 2)[0]
+                v = (attn.v_proj(h) + self._lora(hand, li, "v", h)).view(1, T, self.n_kv, self.d).transpose(1, 2)[0]
                 hand.K[li] = k if hand.K[li] is None else torch.cat([hand.K[li], k], dim=1)
                 hand.V[li] = v if hand.V[li] is None else torch.cat([hand.V[li], v], dim=1)
                 N = hand.K[li].shape[1]
@@ -184,9 +211,9 @@ class Engine:
                 attn = layer.self_attn
                 incoming = x[:, 0]
                 h = layer.input_layernorm(x)
-                q = attn.q_norm(attn.q_proj(h).view(B, 1, self.n_heads, self.d)).transpose(1, 2)
+                q = attn.q_norm((attn.q_proj(h) + self._lora_rows(hands, li, "q", h)).view(B, 1, self.n_heads, self.d)).transpose(1, 2)
                 k = attn.k_norm(attn.k_proj(h).view(B, 1, self.n_kv, self.d)).transpose(1, 2)
-                v = attn.v_proj(h).view(B, 1, self.n_kv, self.d).transpose(1, 2)
+                v = (attn.v_proj(h) + self._lora_rows(hands, li, "v", h)).view(B, 1, self.n_kv, self.d).transpose(1, 2)
                 outs = []
                 for b, hand in enumerate(hands):
                     n0, t0, peers, senders, snap, M = plans[b]

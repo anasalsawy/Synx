@@ -144,6 +144,30 @@ class Mind:
             st.record_spawn(self.persona, task, {"big_r": d.big_r}, sc, prompt=rlv.role_text[:1500] + "\n" + conv[-800:],
                             completion=rlv.text)
 
+    @staticmethod
+    def _blamed(objection: str) -> set[str]:
+        """The lobes an objection of C is about, by what it names; an objection naming none is charged to none."""
+        o, out = objection, set()
+        if re.search(r"\bL\b", o): out.add(policy.L)
+        if re.search(r"\bB\b", o): out.add(policy.B)
+        if re.search(r"big R\b|\bR\b", o): out.add(policy.R)
+        if re.search(r"small r\b|\br\d*\b", o): out.add(policy.r)
+        return out
+
+    def _record_lessons(self, st, task, live, objections, conv) -> None:
+        """Every lobe is scored for its own contribution and keeps a lesson (its role, what it wrote, its reward),
+        so its own adapter can learn from it. R's lesson is its splitting decision (_record_splits)."""
+        label_len = len(self.tok(roles.label("r"), add_special_tokens=False)["input_ids"])
+        for name, lv in live.items():
+            lobe = lv.hand.ident.lobe
+            if lobe not in (policy.L, policy.B, policy.r) or not lv.text.strip():
+                continue
+            hits = sum(1 for o in objections if lobe in self._blamed(o))
+            useful = len(lv.hand.written) > label_len + 8
+            sc = scoring.role_score(lobe, useful=useful, objections=hits, correct=None)
+            st.record_lesson(self.persona, task, lobe, sc, prompt=lv.role_text[:1500] + "\n" + conv[-800:],
+                             completion=lv.text[:1200])
+
     # ---- the turn ----------------------------------------------------------------------------------
     async def turn(self, messages: list[dict], *, tools: list[dict] | None = None, l_budget: int = 200,
                    side_budget: int = 120, with_c: bool = True, max_hands: int = 8,
@@ -334,6 +358,7 @@ class Mind:
                 yield out.get_nowait()
             if st:
                 self._record_splits(st, task or "", live, objections, max_hands, counter["limited"], conv)
+                self._record_lessons(st, task or "", live, objections, conv)
                 st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
                 for n, lv in live.items():
                     if lv.hand.ident.lobe == policy.B and lv.text.strip():

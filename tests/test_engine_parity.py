@@ -58,3 +58,42 @@ def test_batched_step_equals_stepping_alone_and_with_peers(real):
     assert torch.allclose(batched[0], ref_a, atol=1e-3) and torch.allclose(batched[2], ref_c, atol=1e-3)
     assert torch.allclose(batched[1], ref_b, atol=1e-3)
     assert batched[0].argmax() == ref_a.argmax() and batched[1].argmax() == ref_b.argmax()
+
+
+def test_role_adapters_reach_only_their_persona_and_role_and_batch_equals_single(real):
+    """Ch. 12: an adapter belongs to one persona's one role. Other personas' hands are
+    bit-identical to having no adapter at all; a batched step equals a single step with the adapter on."""
+    import copy
+    import torch
+    from synx import learning, policy
+    from synx.engine import Engine
+    model, tok = real
+    ids = tok("You are a helper. Say hi.", add_special_tokens=False)["input_ids"]
+    memo = {id(t): t for t in list(model.parameters()) + list(model.buffers())}
+    shadow = copy.deepcopy(model, memo)
+    learning.attach(shadow, rank=4, alpha=8.0)
+    for m in learning.loras(shadow):
+        m.B.data.normal_(0, 0.05)          # a non-trivial adapter (as after training)
+    st = learning.state(shadow)
+
+    def run(adapter):
+        e = Engine(model)
+        if adapter:
+            e.set_adapter("alice", "L", st, {"rank": 4, "alpha": 8.0})
+        hs = [e.add_hand(n, policy.Ident(p, l)) for n, p, l in (("aL", "alice", "L"), ("aB", "alice", "B"), ("bL", "bob", "L"))]
+        for h in hs:
+            e.prefill(h, ids)
+        batch = e.forward_batch(hs, [ids[0]] * 3)
+        e2 = Engine(model)
+        if adapter:
+            e2.set_adapter("alice", "L", st, {"rank": 4, "alpha": 8.0})
+        h2 = e2.add_hand("aL", policy.Ident("alice", "L"))
+        e2.prefill(h2, ids)
+        single = e2.forward(h2, [ids[0]])
+        return batch, single
+
+    (ba, sa), (b0, s0) = run(True), run(False)
+    assert not torch.allclose(ba[0], b0[0], atol=1e-4)           # alice's L is changed by her L adapter
+    assert torch.equal(ba[2], b0[2])                             # another persona's L is exactly as without it
+    # her B has no adapter of its own; it can differ only because it reads her adapted L through shared attention
+    assert torch.allclose(ba[0], sa, atol=1e-3)                 # batched step equals single step with the adapter

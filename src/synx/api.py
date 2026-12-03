@@ -43,6 +43,8 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
 
     def mind_for(persona: str) -> Mind:
         if persona not in minds:
+            if learner is not None:
+                learner.restore(persona)  # what this persona's roles had learned survives a restart
             minds[persona] = Mind(engine, tokenizer, persona=persona, store=store)
         return minds[persona]
 

@@ -1,0 +1,316 @@
+SYNAX — Learning and Weight Update Mechanism
+
+Synaptic Intelligence Architecture by SAWII
+
+1. Fundamental learning objectives
+
+Synax must learn at three interconnected levels:
+
+* Individual intelligence: Each lobe improves its reasoning and performance within its assigned responsibilities.
+* Interdependent intelligence: Lobes learn how to communicate, interpret and respond to one another through attention and activation pathways.
+* Collective intelligence: The entire architecture learns how to produce better outcomes through simultaneous reasoning, verification, collaboration and adaptive concurrency.
+
+Learning must produce measurable changes in trainable neural parameters. Updating memory, storing instructions, adjusting prompts or recording performance scores alone does not constitute neural learning.
+
+2. Two distinct mechanisms of improvement
+
+Immediate cognitive adjustment
+
+During active inference, C continuously evaluates the cognitive and operational performance of other lobes.
+
+Through permitted activation pathways, C can influence their ongoing computation, allowing them to reconsider, correct or improve their decisions before completing the current task.
+
+This changes the current computational state, not necessarily the model’s persistent weights.
+
+Persistent neural learning
+
+The decisions, outcomes, corrections and performance evaluations generated during inference become training evidence.
+
+This evidence must be converted into appropriate training objectives, differentiated through the relevant computational pathways and used to update trainable weights.
+
+Consequently, Synax should gradually become better at performing similar tasks without requiring the same corrective intervention repeatedly.
+
+3. Individual lobe responsibilities and learning
+
+Lobe	What it must learn
+L	Natural conversation, user intent, leadership, appropriate allocation of B lanes and integration of collective understanding.
+B	Strategic reasoning, memory utilization, decomposition, dependency management, task ownership and appropriate allocation of big-R lanes.
+R	Operational reasoning, tool selection, execution planning, alternative approaches and appropriate allocation of small-r workers.
+r	Accurate execution, cooperation, efficient task completion and avoidance of duplicate side effects.
+C	Independent verification, contradiction detection, error identification, concurrency evaluation and appropriate corrective influence.
+V	Accurate perception, interpretation and representation of environmental information.
+
+Every lobe must learn its responsibilities without losing the underlying model’s general intelligence or natural reasoning capabilities.
+
+Training must not turn lobes into rigid instruction-following scripts.
+
+4. Learning latent communication
+
+Attention and activation crossing must become learned communication mechanisms rather than arbitrary interference between neural networks.
+
+The sending lobe must learn to produce useful latent representations.
+
+The receiving lobe must learn to interpret those representations, distinguish relevant information from irrelevant information, and incorporate permitted influence into its own reasoning.
+
+Each sender must retain an independently identifiable representation.
+
+Do not indiscriminately average, merge or blend multiple lobes’ hidden states into a single representation. Such blending risks destroying sender-specific information and corrupting the receiver’s reasoning.
+
+Train the communication pathways so that:
+
+* Relevant signals are understood.
+* Irrelevant signals are ignored.
+* Corrective signals produce appropriate reconsideration.
+* Contradictory information remains distinguishable.
+* Multiple simultaneous senders remain individually interpretable.
+* The receiver retains its identity, knowledge and reasoning capabilities.
+
+Explicit textual dialogue between lobes is permitted only between B and R. All other inter-lobe communication must remain latent.
+
+Textual training labels may be used to supervise learning, but must not become runtime communication channels.
+
+5. Preserve the architectural communication map
+
+Attention provides information visibility. Activation provides permitted cognitive influence.
+
+These are distinct mechanisms and must be trained and tested separately.
+
+Lobe	Receives activation influence from	Sends activation influence to
+L	C only	All applicable lobes except C and R
+B	L and C	Other B lanes
+C	Nobody	All other lobes
+R	C only	Other R lanes and its own workers
+r	C and permitted peer workers	Permitted peer workers within its lane
+V	Permitted incoming influence	Nobody
+
+Attention visibility remains globally shared subject to architectural privacy and assignment-scoping restrictions, particularly B-to-R context access.
+
+Forbidden activation routes must remain structurally prohibited. They must not merely receive negative training scores while remaining operationally accessible.
+
+C must remain independent of incoming activation influence.
+
+Training must also prevent unauthorized gradient propagation from undermining these isolation requirements. The builder must explicitly define gradient ownership and stop-gradient boundaries separately from forward communication permissions.
+
+6. Continuous scoring by C
+
+C evaluates each lobe according to its responsibilities and the quality of its contribution.
+
+Evaluation must occur throughout the cognitive and operational process, not exclusively after the final response.
+
+Scoring dimensions include:
+
+* Reasoning accuracy.
+* Factual correctness.
+* User-intent alignment.
+* Completeness.
+* Role adherence.
+* Appropriate use of shared cognition.
+* Appropriate response to corrective influence.
+* Task decomposition.
+* Concurrency efficiency.
+* Execution success.
+* Resource efficiency.
+* Avoidance of redundant work.
+* Preservation of dependencies and safety constraints.
+
+Scores must be attributable to specific decisions and responsible lobes.
+
+A collective failure must not automatically penalize every lobe equally. Credit and blame must be assigned according to the contribution of each lobe.
+
+C itself must be trained against independently established ground truth, external evaluations and verified outcomes. It cannot be the sole authority determining whether its own judgments are correct.
+
+7. Adaptive concurrency learning
+
+Concurrency allocation must be learned rather than imposed through a fixed default number of workers.
+
+The allocation authority is:
+
+L → B lanes → big-R lanes → small-r workers
+
+L decides how many B lanes are needed.
+
+B decides how many big-R lanes are needed.
+
+Each big-R lane decides how many small-r workers are needed.
+
+The starting allocation is one lane at each required level. Additional lanes are created when the responsible lobe identifies a meaningful opportunity for concurrent work.
+
+There must be no unconditional three-worker default.
+
+C evaluates whether each allocation decision was appropriate.
+
+Example
+
+A big-R lane receives a task containing three independent operations.
+
+If it executes all three sequentially despite a meaningful opportunity for safe concurrent execution, C assigns negative reinforcement to the big-R allocation decision.
+
+If it creates three workers, executes the independent operations concurrently and reduces completion time without compromising correctness, it receives positive reinforcement.
+
+If it unnecessarily creates five workers, introduces duplicate execution or increases resource consumption without meaningful benefit, it receives negative reinforcement.
+
+The objective is not to maximize the number of lanes.
+
+The objective is to learn the optimal degree of concurrency for the actual task.
+
+8. Converting scores into weight updates
+
+A performance score does not directly modify neural weights.
+
+The score must be converted into a valid optimization objective.
+
+For differentiable supervised objectives, use losses that measure the difference between the predicted behavior and the desired behavior.
+
+For discrete decisions, such as spawning workers or selecting tools, use an appropriate policy-learning or preference-learning objective.
+
+A simplified policy-gradient objective is:
+
+Policy loss = −Advantage × log probability of the selected action
+
+Advantage represents how much better or worse the selected action performed relative to an appropriate baseline.
+
+Positive advantage increases the likelihood of similar decisions.
+
+Negative advantage decreases their likelihood.
+
+The optimizer updates the relevant trainable parameters according to the computed gradients.
+
+A simplified gradient-descent update is:
+
+New weights = Old weights − Learning rate × Gradient of loss
+
+The builder must not implement reinforcement by arbitrarily adding or subtracting C’s numerical score from neural weights.
+
+9. Collective training objective
+
+The overall training objective should combine multiple learning components:
+
+Total loss = Individual reasoning loss + Communication loss + Collective outcome loss + Verification loss + Concurrency loss + Preservation loss
+
+Each component must have an independently configurable coefficient.
+
+Individual reasoning loss improves each lobe’s assigned responsibilities.
+
+Communication loss trains useful latent information exchange.
+
+Collective outcome loss improves the architecture’s combined performance.
+
+Verification loss improves C’s detection and correction abilities.
+
+Concurrency loss improves adaptive lane allocation.
+
+Preservation loss protects existing knowledge, language ability, natural reasoning and role identity against degradation.
+
+The relative coefficients must be established through controlled experiments rather than arbitrary permanent constants.
+
+10. Backpropagation through communication pathways
+
+The training implementation must preserve differentiability across permitted attention and activation crossing operations wherever joint learning is intended.
+
+If a sender produces a latent representation that influences a receiver’s output, the receiver’s learning objective should be capable of training the authorized communication parameters and, where permitted, the sender’s trainable parameters.
+
+This allows both sides to learn how to communicate.
+
+The implementation must avoid accidentally breaking the computational graph through:
+
+* Unintended tensor detachment.
+* Conversion into Python lists or NumPy arrays.
+* Non-differentiable serialization.
+* Inference-only execution contexts.
+* Unintended gradient-blocking operations.
+
+Where architectural isolation requires gradient blocking, that boundary must be deliberate and explicitly tested.
+
+Independent sender representations must remain distinguishable throughout the communication process.
+
+11. Continuous learning lifecycle
+
+For every eligible interaction:
+
+1. Capture the relevant cognitive and operational decisions.
+2. Record the responsible lobe and selected action.
+3. Record C’s evaluation and verified external outcomes.
+4. Associate rewards or penalties with the responsible decisions.
+5. Construct the appropriate training examples or reinforcement trajectories.
+6. Calculate the training losses.
+7. Perform backpropagation.
+8. Validate gradients and apply an optimizer update.
+9. Evaluate the updated parameters against held-out controls.
+10. Save the accepted weights and optimizer state durably.
+
+Learning evidence should be collected continuously.
+
+Weight updates may be performed asynchronously or in controlled batches to avoid interrupting natural conversation, concurrent execution or active inference.
+
+Every eligible interaction should contribute to learning where appropriate, but an interaction must not automatically cause an unsafe, unvalidated production weight change.
+
+12. Weight ownership and isolation
+
+The implementation must support independently attributable learning for each lobe.
+
+A negative score assigned to big-R for poor worker allocation must primarily train the parameters responsible for that allocation decision.
+
+It must not indiscriminately modify L’s conversational intelligence, C’s verification abilities or unrelated lobes.
+
+An initial implementation may use:
+
+* A shared pretrained foundation model.
+* Lobe-specific trainable adapters.
+* Independently trainable communication pathways.
+* Trainable allocation and decision policies.
+
+This is a resource-efficient implementation option, not a requirement to permanently freeze the foundation model.
+
+Full or partial foundation-weight training may be introduced when justified by experimental results and available resources.
+
+13. Durable learning
+
+Learning must survive worker termination, application restarts, serverless scale-to-zero events and subsequent inference sessions.
+
+Every accepted checkpoint must preserve:
+
+* Trainable model and adapter weights.
+* Communication pathway parameters.
+* Optimizer state.
+* Learning-rate scheduler state.
+* Training step.
+* Architecture revision.
+* Dataset revision.
+* Evaluation results.
+* Checkpoint integrity information.
+
+A checkpoint stored only in an ephemeral worker filesystem is insufficient.
+
+Training must resume from a verified durable checkpoint rather than silently starting again from the original pretrained weights.
+
+14. Mandatory proof of learning
+
+The builder must demonstrate actual learning through controlled experiments.
+
+Required evidence includes:
+
+Test	Required result
+Gradient propagation	Finite, nonzero gradients in intended trainable parameters.
+Forbidden pathways	No unauthorized influence or gradient propagation.
+Optimizer update	Measurable parameter changes after optimization.
+Sender isolation	Individual senders remain distinguishable.
+Communication learning	Improved interpretation of previously unseen latent signals.
+Concurrency learning	Improved allocation decisions on unseen tasks.
+Collective reasoning	Better outcomes than isolated-lobe controls.
+Knowledge preservation	No unacceptable degradation of underlying intelligence.
+Checkpoint reload	Identical accepted parameters after durable reload.
+Continued learning	Training resumes from the previous accepted state.
+
+Validation must include communication-disabled controls, irrelevant-signal controls, contradictory-signal controls and multiple-sender tests.
+
+A decreasing training loss alone is insufficient proof that Synax has learned interdependent cognition.
+
+15. Non-negotiable outcome
+
+Synax must progressively learn not only how to answer questions and execute tasks, but how to operate as an interdependent cognitive architecture.
+
+It must learn when to divide reasoning, when to allocate additional workers, when to reconsider a decision, when to incorporate another lobe’s information, and when to reject irrelevant influence.
+
+Verification must become a mechanism for both immediate cognitive correction and persistent improvement.
+
+The ultimate objective is an architecture whose collective intelligence improves through experience while preserving natural reasoning, individual lobe identity, architectural boundaries and adaptive concurrency.

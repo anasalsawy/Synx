@@ -31,7 +31,8 @@ create table if not exists verdicts(id text primary key, persona text not null, 
 create table if not exists spawn_decisions(id text primary key, persona text not null, task text, big_r text,
   record text not null, local real, global_score real, reward real, correct integer, ts real not null);
 create table if not exists training_examples(id text primary key, persona text not null, role text not null,
-  prompt text not null, completion text not null, reward real not null, source text, ts real not null, used_in text);
+  prompt text not null, completion text not null, reward real not null, source text, ts real not null, used_in text,
+  local real, task text);
 create table if not exists tasks(id text primary key, persona text not null, status text not null,
   created real not null, updated real not null, cancelled integer not null default 0, events text not null default '[]');
 """
@@ -49,6 +50,10 @@ class Store:
         self._lock = threading.Lock()
         with self._conn() as c:
             c.executescript(SCHEMA)
+            cols = {r[1] for r in c.execute("pragma table_info(training_examples)")}
+            for col, typ in (("local", "real"), ("task", "text")):  # databases from before lessons for every role
+                if col not in cols:
+                    c.execute(f"alter table training_examples add column {col} {typ}")
 
     @classmethod
     def from_env(cls) -> "Store":
@@ -247,8 +252,9 @@ class Store:
             c.execute("insert into spawn_decisions values(?,?,?,?,?,?,?,?,?,?)",
                       (did, persona, task, record["big_r"], json.dumps(scored), scored["local"], scored["global"],
                        scored["reward"], None, time.time()))
-            c.execute("insert into training_examples values(?,?,?,?,?,?,?,?,NULL)",
-                      (did, persona, "R", prompt, completion, scored["reward"], "spawn:" + task, time.time()))
+            c.execute("insert into training_examples values(?,?,?,?,?,?,?,?,NULL,?,?)",
+                      (did, persona, "R", prompt, completion, scored["reward"], "spawn:" + task, time.time(),
+                       scored["local"], task))
         return did
 
     def rescore_task(self, persona: str, task: str, *, correct: bool, global_score: float | None = None) -> int:
@@ -265,9 +271,30 @@ class Store:
                                     global_score=(40.0 if correct else -40.0) if global_score is None else global_score)
                 c.execute("update spawn_decisions set record=?, local=?, global_score=?, reward=?, correct=? where id=?",
                           (json.dumps(new), new["local"], new["global"], new["reward"], int(correct), r["id"]))
-                c.execute("update training_examples set reward=? where id=?", (new["reward"], r["id"]))
+                c.execute("update training_examples set reward=?, local=? where id=?", (new["reward"], new["local"], r["id"]))
+                n += 1
+            g = (40.0 if correct else -40.0) if global_score is None else global_score
+            for r in c.execute("select id, local from training_examples where persona=? and task=? and id like 'ls_%'",
+                               (persona, task)).fetchall():
+                c.execute("update training_examples set reward=? where id=?", (0.7 * r["local"] + 0.3 * g, r["id"]))
                 n += 1
         return n
+
+    def record_lesson(self, persona: str, task: str, role: str, scored: dict, *, prompt: str, completion: str) -> str:
+        """One lobe's decision for this turn, its C score and its text: a training example for that role."""
+        self._who(persona)
+        lid = "ls_" + uuid.uuid4().hex[:10]
+        with self._lock, self._conn() as c:
+            c.execute("insert into training_examples values(?,?,?,?,?,?,?,?,NULL,?,?)",
+                      (lid, persona, role, prompt, completion, scored["reward"], "turn:" + task, time.time(),
+                       scored["local"], task))
+        return lid
+
+    def roles_with_lessons(self, persona: str) -> list[str]:
+        self._who(persona)
+        with self._conn() as c:
+            return [r[0] for r in c.execute(
+                "select distinct role from training_examples where persona=? and used_in is null and reward != 0", (persona,))]
 
     def examples(self, persona: str, role: str = "R", *, only_unused: bool = False) -> list[dict]:
         self._who(persona)
