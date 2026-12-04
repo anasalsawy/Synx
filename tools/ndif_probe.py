@@ -64,16 +64,17 @@ def _():
     return {"before": float(before), "after": float(after)}
 
 
-@check("multi_token_generation_with_intervention_each_step")
+@check("decode_step_writes_take_effect_inside_one_remote_job")
 def _():
-    with model.generate("Write a short sentence about the sea.", max_new_tokens=8, remote=True) as gen:
-        steps = []
-        with gen.iter[:]:
-            h = out_of(layers[MID])
-            h[:, -1] = h[:, -1] * 1.0          # a write at every decode step, inside one remote job
-            steps.append(1)
-        out = model.generator.output.save()
-    return {"tokens": int(out.shape[-1])}
+    def run(scale):
+        with model.generate("Write a short sentence about the sea.", max_new_tokens=8, remote=True) as tracer:
+            for step in tracer.iter[:]:
+                h = out_of(layers[MID])
+                h[:, -1] = h[:, -1] * scale     # a write at every decode step, inside one remote job
+            out = tracer.result.save()
+        return out[0].tolist()
+    base, zeroed = run(1.0), run(0.0)
+    return {"baseline_tokens": base[-8:], "zeroed_tokens": zeroed[-8:], "writes_changed_output": base != zeroed}
 
 
 @check("two_lanes_one_batch_share_all_layers")
@@ -96,7 +97,7 @@ def _():
             h = out_of(layers[MID])
             h[0, -1] = a                        # state from the first trace used in the second, same job
             b = model.lm_head.output[0, -1].save()
-    return {"ok": True}
+    return {"state_shared": True}
 
 
 @check("past_key_values_across_jobs")
