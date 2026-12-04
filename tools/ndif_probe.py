@@ -68,13 +68,14 @@ def _():
 def _():
     def run(scale):
         with model.generate("Write a short sentence about the sea.", max_new_tokens=8, remote=True) as tracer:
+            toks = list().save()
             for step in tracer.iter[:]:
                 h = out_of(layers[MID])
                 h[:, -1] = h[:, -1] * scale     # a write at every decode step, inside one remote job
-            out = tracer.result.save()
-        return out[0].tolist()
+                toks.append(model.lm_head.output[0, -1].argmax(-1).item())
+        return list(toks)
     base, zeroed = run(1.0), run(0.0)
-    return {"baseline_tokens": base[-8:], "zeroed_tokens": zeroed[-8:], "writes_changed_output": base != zeroed}
+    return {"baseline_tokens": base, "zeroed_tokens": zeroed, "steps": len(base), "writes_changed_output": base != zeroed}
 
 
 @check("two_lanes_one_batch_share_all_layers")
