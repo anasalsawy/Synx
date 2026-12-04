@@ -7,8 +7,8 @@ CONFIG.set_default_api_key(os.environ["NDIF_API_KEY"])
 NAME = os.environ.get("NDIF_MODEL") or os.environ["NDIF_MODELS"].split(",")[0].strip()
 
 
-def report(name, ok, **kw):
-    print(json.dumps({"check": name, "ok": ok, **kw}, default=str), flush=True)
+def report(check_name, ok, **kw):
+    print(json.dumps({"check": check_name, "ok": ok, **kw}, default=str), flush=True)
 
 
 def check(name):
@@ -27,7 +27,7 @@ def check(name):
 model = LanguageModel(NAME)
 layers = model.model.layers
 N = len(layers)
-report("model", True, name=NAME, layers=N)
+report("model", True, model=NAME, layers=N)
 MID = N // 2
 
 
