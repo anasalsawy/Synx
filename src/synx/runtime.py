@@ -29,6 +29,8 @@ TAG = {"remember": re.compile(r"<remember kind=\"(episodic|semantic|procedural)\
        "commit": re.compile(r"<commit(?: due=\"([^\"]*)\")?>(.*?)</commit>", re.S),
        "done": re.compile(r"<done id=\"(m_[0-9a-f]+)\">(.*?)</done>", re.S),
        "b_lane": re.compile(r"<b_lane name=\"([^\"]*)\">(.*?)</b_lane>", re.S),
+       "to_task": re.compile(r"<to_task id=\"([^\"]*)\">(.*?)</to_task>", re.S),
+       "cancel": re.compile(r"<cancel_task id=\"([^\"]*)\"\s*/>"),
        "assign": re.compile(r"<assign name=\"([^\"]*)\">(.*?)</assign>", re.S),
        "spawn": re.compile(r"<spawn>(.*?)</spawn>", re.S),
        "tool": re.compile(r"<tool_call>(.*?)</tool_call>", re.S)}
@@ -44,7 +46,8 @@ DEFAULT_PARTS = ("carry out the assignment",)
 
 class SpeechFilter:
     """What L says to the person: its control blocks never leave (<b_lane ...>...</b_lane>, <needs_result/>)."""
-    BLOCKS = (("<b_lane", "</b_lane>"), ("<needs_result", "/>"))
+    BLOCKS = (("<b_lane", "</b_lane>"), ("<needs_result", "/>"), ("<to_task", "</to_task>"),
+              ("<cancel_task", "/>"))
 
     def __init__(self) -> None:
         self.buf, self.closer = "", None
@@ -89,6 +92,7 @@ class Flow:
     attached: bool = True                          # a response is still reading this flow's events
     finished: bool = False
     calls: list = field(default_factory=list)
+    task_id: str = ""
     needs_result: bool = False                     # L said it cannot answer correctly without an execution result
     live: dict = field(default_factory=dict)
     task: object = None
@@ -124,6 +128,8 @@ class Mind:
         self.im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self._turns = 0
         self.flows: dict[str, Flow] = {}
+        self.by_task: dict[str, Flow] = {}   # a running task's flow, so only its owner can be reached
+        self.l_lock = asyncio.Lock()         # one standing L: one voice at a time, however many tasks are under way
         self.on_finish = None  # called (task id) when a flow has fully finished: the learner is woken here
 
     # ---- prompts -----------------------------------------------------------------------------------
@@ -217,7 +223,8 @@ class Mind:
         if st:  # one memory and one sense of time for the whole mind: every lobe reads the same account
             last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
             st.note_interaction(me, session=self.session, task=task or "")
-            self.last_context = temporal.brief(st, me, str((last_user or {}).get("content") or ""), tz=self.tz)
+            self.last_context = temporal.brief(st, me, str((last_user or {}).get("content") or ""), tz=self.tz,
+                                               exclude=task or "")
             messages = list(messages) + [{"role": "system", "content": "What this mind knows now, from its own memory "
                          "and clock: " + self.last_context}]  # after the conversation: its start stays the same turn to turn
         resumed = None
@@ -289,10 +296,21 @@ class Mind:
                 lv.queue = op[-1:] if len(op) > 1 else list(op)
             lv.ready = asyncio.ensure_future(read_prompt())  # background: the hands already writing carry on
             live[name] = lv
-            if st:
+            if st and lobe == policy.L:  # the one standing L: its physical hand changes, its identity does not
+                st.register_lane(me, f"{me}.L", role=lobe, responsibility="the persona's conversational voice",
+                                 objective="speak with the person; hold the persona's one history",
+                                 reason="standing")
+            elif st:
                 st.register_lane(me, prefix + name, role=lobe, parent=parent, responsibility=tag or role_text[:80],
                                  objective=role_text[:200], reason="opened by " + (parent or "the request"))
 
+        await self.l_lock.acquire()  # the persona has one L: a second message waits its turn to be answered
+        l_held = {"on": True}
+
+        def let_go_of_l() -> None:
+            if l_held["on"]:
+                l_held["on"] = False
+                self.l_lock.release()
         start("L", policy.L, roles.L_ROLE, l_budget, sync=True)
         await live["L"].ready  # L's own prompt is the one thing the first word waits for
         live["L"].ready = None
@@ -320,10 +338,34 @@ class Mind:
             lv.seen[k] = True
             return False
 
+        def route_to_task(target: str, words: str, name: str) -> None:
+            other = self.by_task.get(target)
+            if other is None or other is fl or other.finished:
+                emit(Event("note", f"{target} is not running; nothing was passed to it", name))
+                if st:
+                    st.append(me, "sketchpad", f"person said about {target} (not running): {words}", author="L", ref=task or "")
+                return
+            other.inbox.append(words)
+            if st:
+                st.task_event(me, target, {"kind": "note", "data": "the person added: " + words[:200], "hand": "L"})
+            emit(Event("note", f"passed to the owner of {target}", name))
+
+        def stop_task(target: str, name: str) -> None:
+            if st and target != task and st.cancel_task(me, target):
+                emit(Event("note", f"cancelled {target} only", name))
+            else:
+                emit(Event("note", f"{target} could not be cancelled (not running here)", name))
+
         def after(name: str, lv: Live) -> None:
             """What a hand's newest words ask for."""
             role = lv.hand.ident.lobe
             if role in (policy.L,):
+                for m in TAG["to_task"].finditer(lv.text):  # L passes the person's words to the one task they concern
+                    if not acted(lv, "to_task", m.group(0)):
+                        route_to_task(m.group(1), m.group(2).strip(), name)
+                for m in TAG["cancel"].finditer(lv.text):  # and stops only the task the person named
+                    if not acted(lv, "cancel", m.group(0)):
+                        stop_task(m.group(1), name)
                 for m in TAG["b_lane"].finditer(lv.text):
                     if not acted(lv, "b_lane", m.group(0)):
                         counter["lane"] += 1
@@ -425,6 +467,7 @@ class Mind:
                     speech_all["t"] += rest
                     if rest:
                         emit(Event("token", rest, "L"))
+                    let_go_of_l()
                     fl.needs_result = "<needs_result" in live["L"].text
                     if st:
                         st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
@@ -484,13 +527,18 @@ class Mind:
                 for n, lv in live.items():
                     if lv.hand.ident.lobe == policy.B and lv.text.strip():
                         st.append(me, "blueprint", lv.text.strip(), author="B", ref=task or "")
-                    st.finish_lane(me, prefix + n, "done" if lv.done else "failed",
-                                   "" if lv.done else "stopped before finishing")
+                    if lv.hand.ident.lobe != policy.L:  # L is standing: it does not end with a task
+                        st.finish_lane(me, prefix + n, "done" if lv.done else "failed",
+                                       "" if lv.done else "stopped before finishing")
             if st and task:
-                st.finish_task(me, task, "done")
+                was_cancelled = bool((st.task(me, task) or {}).get("cancelled"))
+                st.finish_task(me, task, "cancelled" if was_cancelled else "done")
         finally:
+            let_go_of_l()
             fl.finished = True
             self.flows.pop(fl.id, None)
+            if task and self.by_task.get(task) is fl:
+                self.by_task.pop(task)
             self.engine.active_turns -= 1
             for lv in live.values():
                 lv.hand.stop = True
@@ -509,12 +557,10 @@ class Mind:
         and their later calls reach the person at the next request. L holds only when it said it cannot answer
         without an execution result (<needs_result/>), and then only until that call is issued."""
         st, me = self.store, self.persona
-        last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
-        if last:  # work already under way learns that the person spoke again
-            for other in list(self.flows.values()):
-                other.inbox.append(str(last.get("content") or ""))
-        fl = Flow(id=uuid.uuid4().hex[:10])
+        fl = Flow(id=uuid.uuid4().hex[:10], task_id=task or "")
         self.flows[fl.id] = fl
+        if task:
+            self.by_task[task] = fl
         fl.task = asyncio.ensure_future(self._run(fl, messages, tools=tools, task=task, **kw))
         try:
             held = False

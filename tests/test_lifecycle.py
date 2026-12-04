@@ -25,30 +25,44 @@ async def speak(mind, text, **kw):
     return first, said, time.perf_counter() - t0, done
 
 
+def events(st, tid):
+    return st.task("alice", tid)["events"]
+
+
 @pytest.mark.asyncio
-async def test_user_speaks_again_while_the_first_task_is_still_running(real, tmp_path):
+async def test_one_standing_L_routes_follow_ups_status_modification_and_cancellation_to_the_right_task(real, tmp_path):
+    """Two unrelated tasks run. A conversational question touches neither; status is answered from the task list L is
+    given; a modification reaches only the task it concerns; cancelling one task leaves the other running; there is
+    only ever one logical L. (L's routing words are seeded: this is a mechanism test, not natural behaviour.)"""
     model, tok = real
     st = Store(str(tmp_path / "m.db"))
     mind = Mind(Engine(model), tok, persona="alice", store=st)
-    tb = st.new_task("alice", "baseline")
-    base = await speak(mind, "What is two plus two?", tools=TOOLS, l_budget=20, side_budget=20, task=tb)
+    ta = st.new_task("alice", "write notes.txt")
+    await speak(mind, "Please write notes.txt with my meeting notes.", tools=TOOLS, l_budget=12, side_budget=200, seed=SEED, task=ta)
+    tb = st.new_task("alice", "write budget.txt")                      # unrelated: its own task, its own owner
+    await speak(mind, "Also write budget.txt with my monthly budget.", tools=TOOLS, l_budget=12, side_budget=200, seed=SEED, task=tb)
+    assert ta in mind.by_task and tb in mind.by_task
+    # conversational question: nothing is passed to either task
+    tc = st.new_task("alice", "chat")
+    _, said, _, _ = await speak(mind, "What is two plus two?", tools=TOOLS, l_budget=20, side_budget=20, task=tc)
+    assert said.strip() and not [e for e in events(st, ta) + events(st, tb) if "the person added" in str(e.get("data"))]
+    # status: L is shown both tasks, with ids and state, by the mind's own account of the moment
+    assert ta in mind.last_context and tb in mind.last_context and "running" in mind.last_context
+    # modification of A only
+    td = st.new_task("alice", "modify")
+    await speak(mind, "For the notes, use headings.", tools=TOOLS, l_budget=40, side_budget=20, task=td,
+                seed={"L": f'Passing that on. <to_task id="{ta}">use headings in notes.txt</to_task>'})
+    assert any("the person added" in str(e.get("data")) for e in events(st, ta))
+    assert not any("the person added" in str(e.get("data")) for e in events(st, tb))
+    # cancellation of B only
+    te = st.new_task("alice", "cancel")
+    await speak(mind, "Forget the budget.", tools=TOOLS, l_budget=40, side_budget=20, task=te,
+                seed={"L": f'Stopping that. <cancel_task id="{tb}"/>'})
     await mind.settle()
-    t1 = st.new_task("alice", "write notes.txt")
-    first = await speak(mind, "Please write notes.txt with my meeting notes.", tools=TOOLS, l_budget=20,
-                        side_budget=150, seed=SEED, task=t1)
-    assert mind.flows, "the first task's lanes must still be running after its answer was delivered"
-    live_before = len(mind.flows)
-    t2 = st.new_task("alice", "chat")
-    ttft, said, total, _ = await speak(mind, "What is two plus two?", tools=TOOLS, l_budget=20, side_budget=20, task=t2)
-    still_running = any(not f.finished for f in mind.flows.values() if f.id)
-    print(f"\nfirst answered in {first[2]:.2f}s; second ttft {ttft:.2f}s total {total:.2f}s; "
-          f"older flow still running when second answer ended: {still_running} ({live_before} flows)")
-    print(f"idle baseline: ttft {base[0]:.2f}s total {base[2]:.2f}s")
-    assert said.strip()
-    await mind.settle()
-    evs = st.task("alice", t1)["events"]
-    assert any(e["kind"] == "note" and "spoke again" in str(e["data"]) for e in evs)   # B (owner) was told
-    assert st.task("alice", t1)["status"] == "done" and st.task("alice", t2)["status"] == "done"
+    assert st.task("alice", tb)["status"] == "cancelled"                  # not reported as done
+    assert st.task("alice", ta)["status"] == "done"                       # A was not touched by it
+    assert not [l for l in st.lanes("alice") if l["role"] == "L" and l["lane"] != "alice.L"]   # one logical L
+    assert len([l for l in st.lanes("alice") if l["role"] == "L"]) == 1
 
 
 @pytest.mark.asyncio

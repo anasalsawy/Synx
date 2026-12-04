@@ -42,7 +42,7 @@ def local(ts: float, tz: dt.timezone) -> str:
     return dt.datetime.fromtimestamp(ts, tz).strftime("%A %Y-%m-%d %H:%M")
 
 
-def brief(store, persona: str, request: str = "", *, tz: dt.timezone = dt.timezone.utc, recall_k: int = 3) -> str:
+def brief(store, persona: str, request: str = "", *, tz: dt.timezone = dt.timezone.utc, recall_k: int = 3, exclude: str = "") -> str:
     """One account of time and memory for the whole mind (it goes into the shared conversation that every lobe reads)."""
     now = store.clock()
     lines = [f"It is now {local(now, tz)} ({tz.tzname(None) or 'UTC'})."]
@@ -54,8 +54,10 @@ def brief(store, persona: str, request: str = "", *, tz: dt.timezone = dt.timezo
         lines.append("This is your first exchange with this person.")
     tasks = store.open_tasks(persona)
     for t in tasks:
+        if t['id'] == exclude:  # this request's own task is not 'other work under way'
+            continue
         done = [e for e in t["events"] if e.get("kind") in ("tool_call", "lane", "call")]
-        lines.append(f"Unfinished task {t['id']} ({t['status']}), begun {humanize(now - t['created'])} ago, last activity "
+        lines.append(f"Unfinished task {t['id']} ({t['status']}{'; its own lanes carry on without you' if t['status'] == 'running' else ''}), begun {humanize(now - t['created'])} ago, last activity "
                      f"{humanize(now - t['updated'])} ago: {t.get('goal') or 'goal not recorded'} "
                      f"[{len(done)} steps recorded; do not repeat what is already done]")
     promises = store.memories(persona, kinds=("commitment",), status=("active",))
