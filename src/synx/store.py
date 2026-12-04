@@ -41,6 +41,8 @@ create table if not exists memories(id text primary key, persona text not null, 
 create index if not exists mem_by on memories(persona, status, kind, learned);
 create table if not exists interactions(persona text not null, ts real not null, session text, task text);
 create index if not exists inter_by on interactions(persona, ts);
+create table if not exists mem_vec(persona text not null, id text not null, dim integer not null, vec blob not null,
+  primary key(persona, id));
 create virtual table if not exists mem_fts using fts5(persona unindexed, subject, content, tokenize='porter');
 create table if not exists tasks(id text primary key, persona text not null, status text not null,
   created real not null, updated real not null, cancelled integer not null default 0, events text not null default '[]');
@@ -314,6 +316,56 @@ class Store:
     @staticmethod
     def _words(text: str) -> set[str]:
         return {w[:5] for w in re.findall(r"[a-z0-9]{3,}", text.lower())}
+
+    # ---- associative recall (the Embedder's vectors; persona-scoped like everything else) ------------
+    def set_vector(self, persona: str, mid: str, vec: list[float]) -> None:
+        import array
+        self._who(persona)
+        with self._lock, self._conn() as c:
+            if c.execute("select 1 from memories where id=? and persona=?", (mid, persona)).fetchone():
+                c.execute("insert or replace into mem_vec values(?,?,?,?)",
+                          (persona, mid, len(vec), array.array("f", vec).tobytes()))
+
+    def unembedded(self, persona: str, limit: int = 8) -> list[dict]:
+        self._who(persona)
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(
+                "select m.* from memories m left join mem_vec v on v.id=m.id and v.persona=m.persona "
+                "where m.persona=? and v.id is null order by m.learned desc limit ?", (persona, limit))]
+
+    def similar(self, persona: str, qvec: list[float], k: int = 3, exclude: set | None = None,
+                floor: float = 0.0) -> list[dict]:
+        """Memories closest in meaning to ``qvec``, best first. A hit that has since been superseded is replaced by
+        what superseded it (current), carrying the old understanding as ``was``; nothing of another persona is read."""
+        import array
+        self._who(persona)
+        exclude = exclude or set()
+        with self._conn() as c:
+            rows = c.execute("select m.*, v.vec as vec from memories m join mem_vec v on v.id=m.id and v.persona=m.persona "
+                             "where m.persona=?", (persona,)).fetchall()
+            byid = {r["id"]: dict(r) for r in rows}
+            succ = {r["supersedes"]: r["id"] for r in rows if r["supersedes"]}
+        scored = []
+        for r in byid.values():
+            v = array.array("f")
+            v.frombytes(r["vec"])
+            sim = sum(a * b for a, b in zip(qvec, v))
+            scored.append((sim, r))
+        out, seen = [], set()
+        for sim, r in sorted(scored, key=lambda x: -x[0]):
+            if sim < floor or len(out) >= k:
+                break
+            cur, was = r, None
+            while cur["status"] == "superseded" and cur["id"] in succ and succ[cur["id"]] in byid:
+                was = was or cur["content"]
+                cur = byid[succ[cur["id"]]]
+            if cur["status"] not in ("active", "fulfilled") or cur["id"] in seen or cur["id"] in exclude:
+                continue
+            seen.add(cur["id"])
+            d = {k2: v2 for k2, v2 in cur.items() if k2 != "vec"}
+            d["sim"], d["was"] = sim, was
+            out.append(d)
+        return out
 
     def recall(self, persona: str, query: str, k: int = 5, half_life_days: float = 45.0) -> list[dict]:
         """What is relevant to this request, found through the full-text index (not by reading every memory):

@@ -71,7 +71,7 @@ def brief(store, persona: str, request: str = "", *, tz: dt.timezone = dt.timezo
             lines.append(f"Promise [{c['id']}] due in {humanize(c['due'] - now)}: {c['content']}")
     for c in store.memories(persona, kinds=("commitment",), status=("fulfilled",))[-3:]:
         lines.append(f"Kept promise [{c['id']}], completed {humanize(now - c['done'])} ago: {c['content']}")
-    shown = store.recall(persona, request, k=recall_k) if request else []
+    shown = store.recall(persona, request, k=recall_k) if (request and recall_k) else []
     for m in shown:
         if m["kind"] == "commitment":
             continue
@@ -79,7 +79,7 @@ def brief(store, persona: str, request: str = "", *, tz: dt.timezone = dt.timezo
         flag = " (learned long ago; may have changed, check before relying on it)" if (
             m["kind"] == "semantic" and age > STALE_DAYS * 86400) else ""
         lines.append(f"Remembered [{m['id']}] ({m['kind']}, learned {humanize(age)} ago): {m['content']}{flag}")
-    episodes = [e for e in store.memories(persona, kinds=("episodic",), limit=2) if e not in shown]
+    episodes = [e for e in store.memories(persona, kinds=("episodic",), limit=2) if e not in shown] if recall_k else []
     if episodes:
         lines.append("Recent experiences, oldest first: " + " | ".join(
             f"{humanize(now - e['learned'])} ago: {e['content']}" for e in episodes))

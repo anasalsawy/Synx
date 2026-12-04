@@ -81,7 +81,9 @@ async def test_lane_chain_L_to_B_to_R_to_its_first_worker_and_effect_dedup(real,
     tid = st.new_task("alice", "write notes.txt")
     first = [e async for e in mind.turn([{"role": "user", "content": "Write notes.txt for me."}], tools=tools, l_budget=60,
                                         side_budget=40, with_c=True, max_hands=9, seed=seed, task=tid)]
-    assert first[-2].kind == "speech_end" and first[-1].kind == "done"      # the response ended with L's speech
+    kinds = [e.kind for e in first]
+    assert "speech_end" in kinds and kinds[-1] == "done"                      # the response ended; lanes carry on
+    assert first[-1].data["calls"], "the first call is carried by the response itself (the host executes it)"
     await mind.settle()                                                       # the lanes' own lifecycle runs on
     from types import SimpleNamespace as NS
     ev = [NS(kind=e["kind"], data=e["data"], hand=e["hand"]) for e in st.task("alice", tid)["events"]

@@ -21,6 +21,7 @@ from typing import AsyncIterator
 from . import policy, roles
 from .engine import Engine, Hand
 from . import scoring, temporal
+from .embedder import Embedder
 import datetime as dt
 from .store import Store
 
@@ -32,6 +33,7 @@ TAG = {"remember": re.compile(r"<remember kind=\"(episodic|semantic|procedural)\
        "to_task": re.compile(r"<to_task id=\"([^\"]*)\">(.*?)</to_task>", re.S),
        "cancel": re.compile(r"<cancel_task id=\"([^\"]*)\"\s*/>"),
        "assign": re.compile(r"<assign name=\"([^\"]*)\">(.*?)</assign>", re.S),
+       "no_work": re.compile(r"<no_work\s*/>"),
        "spawn": re.compile(r"<spawn>(.*?)</spawn>", re.S),
        "tool": re.compile(r"<tool_call>(.*?)</tool_call>", re.S)}
 OBJECT = re.compile(r"^\s*OBJECT:\s*(.+)$", re.M)
@@ -45,8 +47,8 @@ DEFAULT_PARTS = ("carry out the assignment",)
 
 
 class SpeechFilter:
-    """What L says to the person: its control blocks never leave (<b_lane ...>...</b_lane>, <needs_result/>)."""
-    BLOCKS = (("<b_lane", "</b_lane>"), ("<needs_result", "/>"), ("<to_task", "</to_task>"),
+    """What L says to the person: its control blocks never leave (<b_lane ...>...</b_lane>, routing tags)."""
+    BLOCKS = (("<b_lane", "</b_lane>"), ("<to_task", "</to_task>"),
               ("<cancel_task", "/>"))
 
     def __init__(self) -> None:
@@ -93,9 +95,11 @@ class Flow:
     finished: bool = False
     calls: list = field(default_factory=list)
     task_id: str = ""
-    needs_result: bool = False                     # L said it cannot answer correctly without an execution result
+    decided: bool = False                          # B has said whether tool work is needed (assign or no_work)
+    released: bool = False                         # nothing the host must execute is still on its way
     live: dict = field(default_factory=dict)
     task: object = None
+    error: str = ""
 
 
 @dataclass
@@ -124,6 +128,9 @@ class Mind:
                  tz: dt.timezone = dt.timezone.utc) -> None:
         self.engine, self.tok, self.persona, self.store = engine, tokenizer, persona, store
         self.session, self.tz, self.last_context = session, tz, ""
+        self.embedder = Embedder(engine, tokenizer)
+        self.pace_seeds = False  # tests only: forced opening words are written one per step, so a lane stays alive as long as they last
+        self.recall_floor = 0.28   # calibrated on Qwen3-Embedding: related 0.31-0.54, unrelated 0.12 (tests/test_recall.py)
         self.eos = {tokenizer.eos_token_id, *(i for i in tokenizer.all_special_ids if i is not None)}
         self.im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self._turns = 0
@@ -224,7 +231,7 @@ class Mind:
             last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
             st.note_interaction(me, session=self.session, task=task or "")
             self.last_context = temporal.brief(st, me, str((last_user or {}).get("content") or ""), tz=self.tz,
-                                               exclude=task or "")
+                                               exclude=task or "", recall_k=0)  # recall is B's work, as reasoning develops
             messages = list(messages) + [{"role": "system", "content": "What this mind knows now, from its own memory "
                          "and clock: " + self.last_context}]  # after the conversation: its start stays the same turn to turn
         resumed = None
@@ -250,7 +257,7 @@ class Mind:
 
         def emit(ev: Event) -> None:
             """Every lane event is recorded durably as it happens; a response still reading the flow also gets it."""
-            if st and task and ev.kind in ("lane", "objection", "tool_call", "note"):
+            if st and task and ev.kind in ("lane", "objection", "tool_call", "note", "recall"):
                 st.task_event(me, task, {"kind": ev.kind, "data": ev.data, "hand": ev.hand})
             if fl.attached:
                 out.put_nowait(ev)
@@ -290,10 +297,10 @@ class Mind:
                 lv.next_id = int(logits.argmax())
                 # the words every hand opens with are forced, so they are read as one chunk, not one step each;
                 # only the last is left to the loop, which then asks the model for the first free word
-                if len(op) > 1 and not hand.stop:
+                if len(op) > 1 and not hand.stop and not self.pace_seeds:
                     await self.engine.run(self.engine.forward, hand, op[:-1])
                     lv.text += self.tok.decode(op[:-1])
-                lv.queue = op[-1:] if len(op) > 1 else list(op)
+                lv.queue = list(op) if self.pace_seeds else (op[-1:] if len(op) > 1 else list(op))
             lv.ready = asyncio.ensure_future(read_prompt())  # background: the hands already writing carry on
             live[name] = lv
             if st and lobe == policy.L:  # the one standing L: its physical hand changes, its identity does not
@@ -323,6 +330,7 @@ class Mind:
         # B and C start with L, but L is never held up by their reading of the conversation: they join
         # as soon as L has its first word (on one small device their prompts are read in turn).
         pending = [("B", policy.B, roles.B_ROLE, side_budget)] if with_b else []
+        fl.decided = not with_b
         if with_c:
             pending.append(("C", policy.C, roles.C_ROLE, max(side_budget, l_budget)))
         calls: list[dict] = []
@@ -337,6 +345,51 @@ class Mind:
                 return True
             lv.seen[k] = True
             return False
+
+        surfaced: set[str] = set()   # memories already in this mind's active context: not fetched again
+        RECALL_EVERY = 160           # characters of B's own reasoning between looks at memory
+        user_words = next((str(m.get("content") or "") for m in reversed(asked) if m.get("role") == "user"), "")
+
+        async def index_pending() -> None:
+            for m in st.unembedded(me, 6):
+                st.set_vector(me, m["id"], await self.embedder.aembed((m.get("subject") or "") + " " + m["content"]))
+
+        async def recall_into(lv: Live, query: str) -> None:
+            """B's own act of remembering: by meaning, into B's own context; nothing waits for it."""
+            try:
+                await index_pending()
+                hits = st.similar(me, await self.embedder.aembed(query, query=True), k=2, exclude=surfaced, floor=self.recall_floor)
+                hits = [h for h in hits if h["content"] not in conv]
+                if not hits or lv.done or lv.hand.stop:
+                    return
+                now, notes = st.clock(), []
+                for h in hits:
+                    surfaced.add(h["id"])
+                    age = temporal.humanize(now - h["learned"])
+                    stale = " It may have changed since; check before relying on it." if (
+                        h["kind"] == "semantic" and now - h["learned"] > temporal.STALE_DAYS * 86400) else ""
+                    replaces = f" This replaces an earlier understanding: {h['was']}." if h.get("was") else ""
+                    notes.append(f"[Recalled {h['id']} ({h['kind']}, learned {age} ago, current): {h['content']}.{replaces}{stale}]")
+                    emit(Event("recall", {"id": h["id"], "sim": round(h["sim"], 3)}, lv.hand.name))
+                lv.queue += self.tok("\n" + "\n".join(notes) + "\n", add_special_tokens=False)["input_ids"]
+            except Exception as e:  # noqa: BLE001 -- said plainly in the task record, never silent
+                emit(Event("note", f"recall failed: {e!r}", lv.hand.name))
+            finally:
+                lv.seen[("recall", "busy")] = False
+
+        def look_at_memory(lv: Live) -> None:
+            if not st or lv.seen.get(("recall", "busy")):
+                return
+            mark = lv.seen.get(("recall", "mark"))
+            if mark is None:
+                query = user_words  # the question itself, the first time B looks
+            elif len(lv.text) - mark >= RECALL_EVERY and lv.text.rstrip()[-1:] in ".!?\n:;":
+                query = user_words + " " + lv.text[-300:]  # what B is now thinking about pulls up what it reminds it of
+            else:
+                return
+            lv.seen[("recall", "busy")] = True
+            lv.seen[("recall", "mark")] = len(lv.text)
+            lv.seen[("recall", "task")] = asyncio.ensure_future(recall_into(lv, query))
 
         def route_to_task(target: str, words: str, name: str) -> None:
             other = self.by_task.get(target)
@@ -372,6 +425,8 @@ class Mind:
                         lane = f"B{counter['lane']}"
                         emit(Event("lane", {"opened": lane, "scope": m.group(2).strip()}, name))
                         start(lane, policy.B, roles.LANE_ROLE.format(scope=m.group(2).strip()), side_budget, tag=m.group(1), parent=prefix + name)
+            if role == policy.B and len(lv.hand.written) > label_len:
+                look_at_memory(lv)
             if role == policy.B and st:  # B keeps the mind's memory: what it writes in these tags is stored, with time
                 for m in TAG["remember"].finditer(lv.text):
                     if not acted(lv, "remember", m.group(0)):
@@ -391,6 +446,13 @@ class Mind:
                 for m in TAG["done"].finditer(lv.text):
                     if not acted(lv, "done", m.group(0)):
                         st.fulfil(me, m.group(1), m.group(2).strip())
+                if lv.seen.get(("indexed", len(lv.seen))) is None and any(
+                        k[0] in ("remember", "correct", "commit") for k in lv.seen):
+                    lv.seen[("indexed", len(lv.seen))] = True
+                    asyncio.ensure_future(index_pending())
+            if role == policy.B and name == "B" and not fl.decided and (
+                    TAG["assign"].search(lv.text) or TAG["no_work"].search(lv.text)):
+                fl.decided = True  # B has made the decision the host's reply depends on; the rest of its thinking is its own
             if role == policy.B:
                 for m in TAG["assign"].finditer(lv.text):
                     if tools and not acted(lv, "assign", m.group(0)):
@@ -440,6 +502,17 @@ class Mind:
                                        evidence=lv.text[-300:])
 
         speech_ended = False
+
+        def carrying() -> bool:
+            """Is something the host must execute still on its way? B has not yet decided whether tool work is
+            needed, or an execution hand of this request has not yet asked for its first call. (B's remaining
+            thinking, C, memory and learning are not waited for.)"""
+            if not tools:
+                return False
+            if not fl.decided:
+                return True
+            return any(lv.hand.ident.lobe in (policy.R, policy.r) and not lv.done
+                       and not any(k[0] == "tool" for k in lv.seen) for lv in live.values())
         self.engine.active_turns += 1
         try:
             while True:
@@ -460,6 +533,11 @@ class Mind:
                     else:
                         emit(Event("note", "the person spoke again; B had already finished", "B"))
                 active = [n for n, lv in live.items() if not lv.done]
+                if "B" in live and live["B"].done:
+                    fl.decided = True
+                if speech_ended and not fl.released and not carrying():
+                    fl.released = True
+                    emit(Event("carry_over", None, "L"))
                 if live["L"].done and not speech_ended:
                     # the answer is complete: say so at once. B (memory, strategy), C (verification) and execution
                     # carry on until they finish; nothing the person receives waits for them
@@ -468,7 +546,6 @@ class Mind:
                     if rest:
                         emit(Event("token", rest, "L"))
                     let_go_of_l()
-                    fl.needs_result = "<needs_result" in live["L"].text
                     if st:
                         st.append(me, "conversation", speech_all["t"], author="L", ref=task or "")
                     emit(Event("speech_end", speech_all["t"], "L"))
@@ -491,6 +568,8 @@ class Mind:
                     else:
                         tok_id = lv.next_id
                         if tok_id in self.eos or len(lv.hand.written) >= lv.budget:
+                            if lv.seen.get(("recall", "busy")) and len(lv.hand.written) < lv.budget:
+                                continue  # what B is remembering has not arrived yet: B does not finish without it
                             lv.done = True
                             continue
                     lv.text += self.tok.decode([tok_id])
@@ -510,6 +589,8 @@ class Mind:
                         after(name, lv)
                 else:  # nothing ready this round (hands still reading their prompts): wait for one, don't spin
                     waiting = [lv.ready for lv in live.values() if lv.ready is not None and not lv.ready.done()]
+                    waiting += [t for lv in live.values() for k, t in lv.seen.items()
+                                if k == ("recall", "task") and not t.done()]
                     if waiting:
                         await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                 await asyncio.sleep(0)  # a response reading this flow, and other flows, get their turn
@@ -533,6 +614,15 @@ class Mind:
             if st and task:
                 was_cancelled = bool((st.task(me, task) or {}).get("cancelled"))
                 st.finish_task(me, task, "cancelled" if was_cancelled else "done")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 -- a failed flow is recorded as failed, never as done
+            failed_with = repr(e)
+            emit(Event("note", f"the work failed: {failed_with}", "L"))
+            if st and task:
+                st.finish_task(me, task, "failed")
+            fl.error = failed_with
+            raise
         finally:
             let_go_of_l()
             fl.finished = True
@@ -554,8 +644,7 @@ class Mind:
                    **kw) -> AsyncIterator[Event]:
         """Start (or join) the cognitive work for this request and stream what L says. The response ends when L
         has finished speaking, whether or not tools are involved: B, C, R and r keep working, recorded durably,
-        and their later calls reach the person at the next request. L holds only when it said it cannot answer
-        without an execution result (<needs_result/>), and then only until that call is issued."""
+        and their later calls travel with the host's next round trip for that work (its tool-result request)."""
         st, me = self.store, self.persona
         fl = Flow(id=uuid.uuid4().hex[:10], task_id=task or "")
         self.flows[fl.id] = fl
@@ -575,10 +664,12 @@ class Mind:
                 ev = getter.result()
                 if ev.kind == "speech_end":
                     yield ev
-                    held = bool(fl.needs_result and tools)
+                    # HTTP completion is not cognitive completion: the reply ends when L has spoken and what the host
+                    # must execute is on its way (or L said it cannot answer without a result)
+                    held = bool(tools and not fl.released)
                     if not held:
                         break
-                elif ev.kind == "tool_call" and held:
+                elif ev.kind == "carry_over" and held:
                     break
                 else:
                     yield ev

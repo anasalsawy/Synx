@@ -9,8 +9,8 @@ from synx.runtime import Mind
 from synx.store import Store
 
 TOOLS = [{"type": "function", "function": {"name": "write_file", "parameters": {}}}]
-LONG = "Check the notes, then the folder, then the format, then write it. " * 6
-SEED = {"L": "Starting on it. ", "B": LONG + ' <assign name="edit">write the file notes.txt</assign>',
+LONG = "Check the notes, then the folder, then the format, then write it. " * 60
+SEED = {"L": "Starting on it. ", "B": '<assign name="edit">write the file notes.txt</assign> ' + LONG,
         "R": '<tool_call>{"name": "write_file", "arguments": {"path": "notes.txt"}}</tool_call>'}
 
 
@@ -37,10 +37,11 @@ async def test_one_standing_L_routes_follow_ups_status_modification_and_cancella
     model, tok = real
     st = Store(str(tmp_path / "m.db"))
     mind = Mind(Engine(model), tok, persona="alice", store=st)
+    mind.pace_seeds = True   # the seeded work lasts as long as its words
     ta = st.new_task("alice", "write notes.txt")
-    await speak(mind, "Please write notes.txt with my meeting notes.", tools=TOOLS, l_budget=12, side_budget=200, seed=SEED, task=ta)
+    await speak(mind, "Please write notes.txt with my meeting notes.", tools=TOOLS, l_budget=12, side_budget=600, seed=SEED, task=ta)
     tb = st.new_task("alice", "write budget.txt")                      # unrelated: its own task, its own owner
-    await speak(mind, "Also write budget.txt with my monthly budget.", tools=TOOLS, l_budget=12, side_budget=200, seed=SEED, task=tb)
+    await speak(mind, "Also write budget.txt with my monthly budget.", tools=TOOLS, l_budget=12, side_budget=600, seed=SEED, task=tb)
     assert ta in mind.by_task and tb in mind.by_task
     # conversational question: nothing is passed to either task
     tc = st.new_task("alice", "chat")
@@ -66,20 +67,33 @@ async def test_one_standing_L_routes_follow_ups_status_modification_and_cancella
 
 
 @pytest.mark.asyncio
-async def test_call_issued_after_the_answer_is_delivered_later_and_survives_restart(real, tmp_path):
+async def test_a_later_call_rides_the_hosts_tool_result_round_trip_and_survives_restart(real, tmp_path):
+    """Host contract: the first call is in the response; a call issued after the response travels with the host's own
+    next request for that work (its tool result) - the person never sends an unrelated message to fetch it."""
+    import json
     model, tok = real
     db = str(tmp_path / "m.db")
     st = Store(db)
     mind = Mind(Engine(model), tok, persona="alice", store=st)
-    t1 = st.new_task("alice", "write notes.txt")
-    _, _, _, done = await speak(mind, "Please write notes.txt.", tools=TOOLS, l_budget=8, side_budget=60, seed=SEED, task=t1)
-    await mind.settle()                                   # the work ends on its own, after the response
-    pend = Store(db).pending_calls("alice")                # a restarted process still knows what is owed
-    assert len(pend) >= 1 or done.data["calls"]
-    restarted = Mind(Engine(model), tok, persona="alice", store=Store(db))
-    calls = restarted.deliver_calls()
-    assert Store(db).pending_calls("alice") == []         # delivered once, not twice
-    assert calls or done.data["calls"]
+    mind.pace_seeds = True
+    seed = dict(SEED)
+    seed["R"] = ('<tool_call>{"name": "write_file", "arguments": {"path": "a.txt"}}</tool_call>'
+                 + " Now the second part of the work. " * 30
+                 + '<tool_call>{"name": "write_file", "arguments": {"path": "b.txt"}}</tool_call>')
+    t1 = st.new_task("alice", "write a.txt and b.txt")
+    _, _, _, done = await speak(mind, "Please write a.txt and b.txt.", tools=TOOLS, l_budget=8, side_budget=500,
+                                seed=seed, task=t1)
+    first = done.data["calls"]
+    assert [c["arguments"]["path"] for c in first] == ["a.txt"]            # in the response itself
+    await mind.settle()                                                     # the lanes went on and issued the rest
+    assert [c["call"]["arguments"]["path"] for c in Store(db).pending_calls("alice")] == ["b.txt"]
+    restarted = Mind(Engine(model), tok, persona="alice", store=Store(db))  # another worker, same persona
+    msgs = [{"role": "user", "content": "Please write a.txt and b.txt."},
+            {"role": "tool", "tool_call_id": "call_" + first[0]["effect"][:10], "content": "ok, written"}]
+    t2 = Store(db).new_task("alice", "tool result")
+    _, _, _, done2 = await speak(restarted, msgs[-1]["content"], tools=TOOLS, l_budget=8, side_budget=20, task=t2)
+    got = [c["arguments"]["path"] for c in done2.data["calls"]]
+    assert "b.txt" in got and Store(db).pending_calls("alice") == []        # delivered once, with the host's round trip
 
 
 @pytest.mark.asyncio
@@ -91,7 +105,8 @@ async def test_a_killed_worker_leaves_interrupted_not_done_and_nothing_is_lost(r
     st = Store(db)
     mind = Mind(Engine(model), tok, persona="alice", store=st)
     t1 = st.new_task("alice", "write notes.txt")
-    await speak(mind, "Please write notes.txt.", tools=TOOLS, l_budget=8, side_budget=400, seed=SEED, task=t1)
+    _, _, _, done = await speak(mind, "Please write notes.txt.", tools=TOOLS, l_budget=8, side_budget=400, seed=SEED, task=t1)
+    assert [c["name"] for c in done.data["calls"]] == ["write_file"]      # the host got its call in this very response
     for _ in range(400):                      # wait until a lane has actually issued its call
         if any(e["kind"] == "tool_call" for e in st.task("alice", t1)["events"]):
             break
@@ -106,4 +121,4 @@ async def test_a_killed_worker_leaves_interrupted_not_done_and_nothing_is_lost(r
     assert t["status"] == "interrupted"                                         # never reported as done
     assert [l for l in st2.lanes("alice") if l["status"] == "failed"]            # unresolved responsibility remains
     assert not [l for l in st2.lanes("alice") if l["status"] == "active"]
-    assert any(c["call"]["name"] == "write_file" for c in st2.pending_calls("alice"))  # the issued call is still owed
+    assert st2.pending_calls("alice") == []                                      # already handed to the host: not owed twice

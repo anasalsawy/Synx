@@ -136,7 +136,8 @@ PATH = os.environ.get("SYNX_MODEL", "/home/claude/realtest/model")
 
 
 @pytest.mark.skipif(not os.path.exists(PATH), reason="needs the real model at SYNX_MODEL")
-def test_a_real_turn_reads_what_the_worker_before_it_learned_and_writes_new_memory_with_time(tmp_path):
+def test_a_real_turn_reads_what_the_worker_before_it_learned_and_writes_new_memory_with_time(tmp_path, monkeypatch):
+    monkeypatch.setenv("SYNX_EMBED_MODEL", "/home/claude/embed_model/qwen3-emb")
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from synx.engine import Engine
@@ -151,18 +152,25 @@ def test_a_real_turn_reads_what_the_worker_before_it_learned_and_writes_new_memo
     seed = {"B": '<remember kind="episodic">She asked about the station budget</remember>'
                  '<commit due="+2d">Send her the cost breakdown</commit>'}
 
+    tid = s.new_task("ana", "budget question")
+
     async def go():
         mind = Mind(Engine(model), tok, persona="ana", store=s, session="s2")
+        mind.embedder.embed("warm up", query=True)  # a served mind has its embedder loaded before the first request
         text = ""
         async for ev in mind.turn([{"role": "user", "content": "What is the budget for the station?"}], l_budget=40,
-                                  side_budget=40, with_c=False, seed=seed, task="t-real"):
+                                  side_budget=160, with_c=False, seed=seed, task=tid):
             if ev.kind == "token":
                 text += ev.data
+        await mind.settle()
         return mind, text
     mind, text = asyncio.run(go())
     print("\ncontext the whole mind read:\n" + mind.last_context + "\nL said: " + text)
-    assert "12000 dollars" in mind.last_context
-    assert "learned 5 days ago" in mind.last_context and text.strip()
+    assert "12000 dollars" not in mind.last_context          # not pushed into every lobe before inference
+    recalled = [e for e in s.task("ana", tid)["events"] if e["kind"] == "recall"]
+    assert recalled, "B recalled the budget by meaning while it was reasoning"
+    assert any("12000" in m["content"] and m["id"] == recalled[0]["data"]["id"] for m in s.memories("ana"))
+    assert text.strip()
     kinds = {m["kind"]: m for m in s.memories("ana", kinds=("episodic", "commitment"))}
     assert kinds["episodic"]["learned"] == 1_800_000_000.0 + 5 * DAY and kinds["commitment"]["due"] == 1_800_000_000.0 + 7 * DAY
     assert s.interaction_stats("ana")["count"] == 1

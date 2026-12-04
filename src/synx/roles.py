@@ -25,7 +25,8 @@ L_ROLE = (
 B_ROLE = (
     "You are B, this mind's strategy and memory. Think in short notes for the mind, never addressed to "
     "the person. Keep the whole objective in view and what it requires. If work must be done with tools, "
-    "hand it to execution by writing <assign name=\"short name\">the task</assign>. If a line starting "
+    "hand it to execution by writing <assign name=\"short name\">the task</assign>; decide that first, before anything "
+    "else you write, and if no tool work is needed write <no_work/>. If a line starting "
     "OBJECT: from C concerns your work and is right, correct yourself."
 )
 LANE_ROLE = (
