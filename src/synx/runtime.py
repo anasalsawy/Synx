@@ -154,6 +154,21 @@ class Mind:
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
         return "".join(parts)
 
+    def execution_conversation(self, messages: list[dict], tools: list[dict] | None) -> str:
+        """What the execution side (R and its workers) reads in place of the conversation: no history and no request,
+        only the tools it may use and the results of calls already made. What it must do comes from B's assignment."""
+        parts = [f"<|im_start|>system\n{roles.SHARED_EXEC}"]
+        if tools:
+            parts.append("\n\n# Tools\n<tools>\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tools) + "\n</tools>")
+        parts.append("<|im_end|>\n")
+        for m in messages:
+            if m.get("role") == "tool":
+                content = m.get("content") or ""
+                if isinstance(content, list):
+                    content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+                parts.append(f"<|im_start|>user\n[result of a tool call] {content}<|im_end|>\n")
+        return "".join(parts)
+
     def prompt_ids(self, conv: str, role_text: str) -> list[int]:
         text = conv + f"<|im_start|>system\n{role_text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         return self.tok(text, add_special_tokens=False)["input_ids"]
@@ -264,7 +279,9 @@ class Mind:
         counter = {"lane": 0, "round": 0, "limited": 0}
         objections: list[str] = []
 
-        conv_ids = self.tok(conv, add_special_tokens=False)["input_ids"]  # what every hand of this mind reads alike
+        conv_ids = self.tok(conv, add_special_tokens=False)["input_ids"]  # what L, B and C read alike
+        exec_conv = self.execution_conversation(messages, tools)           # what R and its workers read instead
+        exec_ids = self.tok(exec_conv, add_special_tokens=False)["input_ids"]
 
         def start(name: str, lobe: str, role_text: str, budget: int, lane: str | None = None, tag: str = "",
                   parent: str = "", sync: bool = False) -> None:
@@ -277,8 +294,10 @@ class Mind:
                 return
             hand = self.engine.add_hand(prefix + name, policy.Ident(self.persona, lobe, lane))
             lv = Live(hand, budget, role_text=role_text)
-            ids = self.prompt_ids(conv, role_text)
-            plen = len(conv_ids) if ids[:len(conv_ids)] == conv_ids else 0
+            execution = lobe in (policy.R, policy.r)
+            base, base_ids = (exec_conv, exec_ids) if execution else (conv, conv_ids)
+            ids = self.prompt_ids(base, role_text)
+            plen = len(base_ids) if ids[:len(base_ids)] == base_ids else 0
 
             op = self.tok(roles.label(lobe, tag) + (seed or {}).get(lobe, ""), add_special_tokens=False)["input_ids"]
 

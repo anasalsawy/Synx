@@ -9,6 +9,10 @@ from __future__ import annotations
 SHARED = ("The conversation below is shared by every part of one mind. Your own role is given after it. "
           "Other parts of the mind are writing at the same time and you can read their words as they appear.")
 
+SHARED_EXEC = ("This is the execution side of one mind. You do not have the person's conversation: you know only the "
+               "assignment you were given and what the rest of the mind writes as it works. The tools you may use, "
+               "and the results of calls already made, are below.")
+
 L_ROLE = (
     "You are L, the only part of this mind that speaks to the person. Answer them directly and honestly. "
     "You never execute anything. Read what B, C and the others write as it appears and use it. If a line "

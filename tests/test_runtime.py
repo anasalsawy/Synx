@@ -106,3 +106,18 @@ async def test_lane_chain_L_to_B_to_R_to_its_first_worker_and_effect_dedup(real,
                                  round(x["reward"], 1)) for x in sd])
     assert len(sd) == big_r and all(x["record"]["decision"]["initial_workers"] == 1 for x in sd)
     assert len(st.examples("alice")) == big_r
+
+
+def test_execution_side_never_reads_the_conversation_only_tools_and_its_own_results(real):
+    """R and its workers depend on B for what to do: their context holds the tool definitions and tool results, not the
+    person's request or history. L, B and C still read the conversation."""
+    model, tok = real
+    mind = Mind(Engine(model), tok)
+    tools = [{"type": "function", "function": {"name": "write_file", "parameters": {"path": "string"}}}]
+    msgs = [{"role": "user", "content": "SECRETWORD my launch plan is confidential"},
+            {"role": "assistant", "content": "Sure, working on it."},
+            {"role": "tool", "content": "wrote notes.txt ok"}]
+    ex = mind.execution_conversation(msgs, tools)
+    assert "SECRETWORD" not in ex and "confidential" not in ex and "Sure, working" not in ex
+    assert "write_file" in ex and "wrote notes.txt ok" in ex
+    assert "SECRETWORD" in mind.conversation(msgs)
