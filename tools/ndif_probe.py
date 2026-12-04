@@ -4,11 +4,18 @@ import json, os, time, traceback
 from nnsight import CONFIG, LanguageModel
 
 CONFIG.set_default_api_key(os.environ["NDIF_API_KEY"])
+try:
+    CONFIG.APP.REMOTE_LOGGING = False   # the progress spinner buries result lines in the host log
+except Exception:
+    pass
+RESULTS = []
 NAME = os.environ.get("NDIF_MODEL") or os.environ["NDIF_MODELS"].split(",")[0].strip()
 
 
 def report(check_name, ok, **kw):
-    print(json.dumps({"check": check_name, "ok": ok, **kw}, default=str), flush=True)
+    line = json.dumps({"check": check_name, "ok": ok, **kw}, default=str)
+    RESULTS.append(line)
+    print("RESULT " + line, flush=True)
 
 
 def check(name):
@@ -97,3 +104,9 @@ def _():
     with model.trace("The capital of France is", remote=True, use_cache=True):
         pkv = model.output.past_key_values.save() if hasattr(model.output, "past_key_values") else None
     return {"returned_cache": pkv is not None}
+
+
+print("SUMMARY_BEGIN")
+for _l in RESULTS:
+    print("RESULT " + _l, flush=True)
+print("SUMMARY_END", flush=True)
