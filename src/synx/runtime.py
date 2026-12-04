@@ -403,6 +403,8 @@ class Mind:
             while True:
                 if pending and len(live["L"].hand.written) > label_len:
                     start(*pending.pop(0))
+                if st and task and counter["round"] % 50 == 0:
+                    st.touch_task(me, task)  # heartbeat: a long quiet flow is not a dead one
                 if st and task and (st.task(me, task) or {}).get("cancelled"):
                     emit(Event("note", "cancelled", "L"))
                     break

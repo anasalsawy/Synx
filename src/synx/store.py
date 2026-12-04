@@ -385,6 +385,30 @@ class Store:
         for c in calls:
             self.task_event(persona, c["task"], {"kind": "tool_call_delivered", "effect": c["call"].get("effect")})
 
+    def touch_task(self, persona: str, tid: str) -> None:
+        """A live flow proves it is alive; a quiet one is not mistaken for a dead one."""
+        self._who(persona)
+        with self._lock, self._conn() as c:
+            c.execute("update tasks set updated=? where id=? and persona=? and status='running'",
+                      (self.clock(), tid, persona))
+
+    def recover(self, persona: str, alive: set | None = None) -> list[str]:
+        """After a restart: a task still marked running whose worker stopped is recorded as interrupted (never
+        done) and its open lanes as failed, so they remain unresolved responsibilities. Returns those task ids."""
+        self._who(persona)
+        now, gone = self.clock(), []
+        with self._lock, self._conn() as c:
+            for tid, upd in c.execute("select id, updated from tasks where persona=? and status='running'",
+                                      (persona,)).fetchall():
+                if (alive and tid in alive) or now - upd <= self.HEARTBEAT:
+                    continue
+                c.execute("update tasks set status='interrupted', updated=? where id=?", (now, tid))
+                gone.append(tid)
+            if gone:
+                c.execute("update lanes set status='failed', finished=?, evidence='worker stopped before it finished' "
+                          "where persona=? and status='active'", (now, persona))
+        return gone
+
     def finish_task(self, persona: str, tid: str, status: str) -> None:
         self._who(persona)
         with self._lock, self._conn() as c:

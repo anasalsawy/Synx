@@ -66,3 +66,30 @@ async def test_call_issued_after_the_answer_is_delivered_later_and_survives_rest
     calls = restarted.deliver_calls()
     assert Store(db).pending_calls("alice") == []         # delivered once, not twice
     assert calls or done.data["calls"]
+
+
+@pytest.mark.asyncio
+async def test_a_killed_worker_leaves_interrupted_not_done_and_nothing_is_lost(real, tmp_path):
+    """Process death is simulated by cancelling the flow mid-way; a new Store/Mind over the same file must report the
+    truth: interrupted work is not 'done', its lanes are unresolved, calls already issued are still owed."""
+    model, tok = real
+    db = str(tmp_path / "m.db")
+    st = Store(db)
+    mind = Mind(Engine(model), tok, persona="alice", store=st)
+    t1 = st.new_task("alice", "write notes.txt")
+    await speak(mind, "Please write notes.txt.", tools=TOOLS, l_budget=8, side_budget=400, seed=SEED, task=t1)
+    for _ in range(400):                      # wait until a lane has actually issued its call
+        if any(e["kind"] == "tool_call" for e in st.task("alice", t1)["events"]):
+            break
+        await asyncio.sleep(0.1)
+    for f in list(mind.flows.values()):
+        f.task.cancel()                        # the worker dies here
+    await asyncio.sleep(0.2)
+    st2 = Store(db)
+    st2.clock = lambda: __import__("time").time() + 1000      # time passes while no worker runs
+    assert st2.recover("alice") == [t1]
+    t = st2.task("alice", t1)
+    assert t["status"] == "interrupted"                                         # never reported as done
+    assert [l for l in st2.lanes("alice") if l["status"] == "failed"]            # unresolved responsibility remains
+    assert not [l for l in st2.lanes("alice") if l["status"] == "active"]
+    assert any(c["call"]["name"] == "write_file" for c in st2.pending_calls("alice"))  # the issued call is still owed

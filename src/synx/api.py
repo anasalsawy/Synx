@@ -65,6 +65,7 @@ def create_app(engine, tokenizer, keys: dict[str, str] | None = None, store: Sto
         if persona not in minds:
             if learner is not None:
                 learner.restore(persona)  # what this persona's roles had learned survives a restart
+            store.recover(persona)  # work a stopped worker left half-done is recorded as interrupted, not done
             m = minds[persona] = Mind(engine, tokenizer, persona=persona, store=store)
             m.on_finish = lambda _tid, p=persona: asyncio.ensure_future(learn(p))  # the learner wakes when a flow ends
         return minds[persona]
